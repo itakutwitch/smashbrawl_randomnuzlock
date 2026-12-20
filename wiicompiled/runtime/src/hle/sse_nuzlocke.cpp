@@ -1,0 +1,383 @@
+// Subspace Emissary nuzlocke randomizer for Super Smash Bros. Brawl (RSBE01 rev 1).
+//
+// Rules (iTaKu's nuzlocke):
+//   * Every story character is replaced by another one, the same one for the whole run
+//     (a random permutation of the 36 fighters, drawn when the run starts).
+//   * The number of characters a level gives you and the story itself are unchanged.
+//   * One recruit per level ("zone"): when a level brings in characters you have never had,
+//     one of them, drawn at random, is recruited; the others are missed for the whole run.
+//   * A character that loses its life is dead for the rest of the run.
+//   * A dead or missed character's place stays empty: one life less for that level.
+//   * No living character for a level: the run is lost (the mod stops changing the game).
+//
+// How: no hook in the game's code. Once per frame (VI retrace) this reads the Subspace
+// Emissary team the game wrote into its adventure save data and rewrites it before the level
+// loads. Layout of gmAdvData (g_GameGlobal->m_advData), from sqAdventure::setSelChar
+// (sora_scene, 0x806EC000) and Project+Ex's Subspace codes:
+//   +0x2B4 u8      number of selected fighters
+//   +0x2B5 u8      index of the next one to come in
+//   +0x2B9 u8[39]  their gmCharacterKind, 0xFF when unused
+//   +0x2E0         99 stock entries of 8 bytes: s32 state (0 used, -1 free), u8 kind
+//   +0x5FA s8      number of stock entries in use (the lives left)
+//   +0x5FB s8      same count, kept by setSelChar
+//   +0x620 u32     current level id (its top byte is the level on the map: the "zone")
+// A level's team is a fresh write of these lists (from the selection screen or the story).
+// The game clears the whole list of selected fighters when it writes one, so this mod leaves a
+// mark in the list's last slot (never used: no team has 39 fighters) to recognise its own team.
+// While a level plays, the game drops the first stock entry when a life is lost: that is how
+// a death is seen.
+//
+// State: UserData\Nuzlocke\state.txt (delete it to start a new run). Log: UserData\Nuzlocke\log.txt.
+
+#include "sse_nuzlocke.h"
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <ctime>
+#include <filesystem>
+#include <fstream>
+#include <random>
+#include <set>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#include "det_clock.h"
+#include "memory.h"
+#include "runtime_config.h"
+#include "runtime_log.h"
+
+namespace fs = std::filesystem;
+
+namespace SseNuzlocke {
+namespace {
+
+constexpr uint32_t kGameGlobal = 0x805A00E0u;   // GameGlobal* g_GameGlobal
+constexpr uint32_t kSequenceRoot = 0x805B50ACu; // ->0x10 ->0 = current sequence name (as Project+ reads it)
+
+constexpr uint32_t kSelCount = 0x2B4, kSelIndex = 0x2B5, kSelIds = 0x2B9;
+constexpr uint32_t kStocks = 0x2E0, kStockCount = 0x5FA, kStockCount2 = 0x5FB, kLevelId = 0x620;
+constexpr int kMaxSel = 39, kMaxStocks = 99;
+constexpr uint8_t kMark = 0xFE;  // in the last slot of the selected fighters: this mod wrote the team
+
+// The 36 fighters the permutation draws from (gmCharacterKind). Sheik, the Ice Climbers' halves
+// and the Pokemon Trainer's three Pokemon are folded into one entry each (see Canonical).
+constexpr std::array<uint8_t, 36> kPool = {
+    0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B,
+    0x0C, 0x0D, 0x0E, 0x10, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1A,
+    0x1B, 0x1C, 0x1F, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2A, 0x2B};
+
+constexpr const char* kNames[0x2C] = {
+    "Mario", "Donkey Kong", "Link", "Samus", "Zero Suit Samus", "Yoshi", "Kirby", "Fox",
+    "Pikachu", "Luigi", "Captain Falcon", "Ness", "Bowser", "Peach", "Zelda", "Sheik",
+    "Ice Climbers", "Popo", "Nana", "Marth", "Mr. Game & Watch", "Falco", "Ganondorf", "Wario",
+    "Meta Knight", "Pit", "Olimar", "Lucas", "Diddy Kong", "Charizard (Trainer)", "Charizard",
+    "Pokemon Trainer", "Squirtle", "Ivysaur (Trainer)", "Ivysaur", "King Dedede", "Lucario",
+    "Ike", "R.O.B.", "Jigglypuff", "Toon Link", "Wolf", "Snake", "Sonic"};
+
+enum Status : uint8_t { Unknown = 0, Recruited = 1, Missed = 2, Dead = 3 };
+constexpr const char* kStatusNames[] = {"inconnu", "recrute", "rate", "mort"};
+
+// One fighter per pool entry: Sheik is Zelda, Popo and Nana are the Ice Climbers, the
+// Trainer's Pokemon are the Trainer. 0xFF for anything that is not in the pool.
+uint8_t Canonical(uint8_t kind) {
+    switch (kind) {
+    case 0x0F: return 0x0E;
+    case 0x11: case 0x12: return 0x10;
+    case 0x1D: case 0x1E: case 0x1F: case 0x20: case 0x21: case 0x22: return 0x1F;
+    default: break;
+    }
+    return std::find(kPool.begin(), kPool.end(), kind) != kPool.end() ? kind : 0xFF;
+}
+
+const char* Name(uint8_t kind) { return kind < 0x2C ? kNames[kind] : "?"; }
+
+struct Run {
+    bool loaded = false;
+    uint64_t seed = 0;
+    bool lost = false;
+    std::array<uint8_t, 0x40> map{};      // canonical story fighter -> the fighter you get
+    std::array<uint8_t, 0x40> status{};   // per canonical story fighter
+    std::set<uint32_t> zones;             // levels whose recruit has been drawn
+    std::mt19937_64 rng;
+};
+
+struct Team {
+    bool marked = false;  // written by this mod
+    uint8_t selCount = 0;
+    std::array<uint8_t, kMaxSel> sel{};
+    int8_t stockCount = 0;
+    std::array<uint8_t, kMaxStocks> stock{};
+    bool operator==(const Team& o) const {
+        if (marked != o.marked || selCount != o.selCount || stockCount != o.stockCount) return false;
+        for (int i = 0; i < selCount && i < kMaxSel; ++i) if (sel[i] != o.sel[i]) return false;
+        for (int i = 0; i < stockCount && i < kMaxStocks; ++i) if (stock[i] != o.stock[i]) return false;
+        return true;
+    }
+};
+
+Run g_run;
+bool g_haveLast = false;
+Team g_last;          // the team as it was after this mod last looked at (or wrote) it
+uint32_t g_frame = 0;
+bool g_enabled = false;
+
+fs::path Folder() { return RuntimeConfigFile::ApplicationDataDirectory() / "Nuzlocke"; }
+
+void Log(const std::string& line) {
+    RT_LOG(RT_TAG_MOD) << "nuzlocke: " << line << std::endl;
+    std::ofstream out(Folder() / "log.txt", std::ios::app);
+    if (!out) return;
+    const std::time_t now = std::time(nullptr);
+    char stamp[32];
+    std::strftime(stamp, sizeof stamp, "%H:%M:%S", std::localtime(&now));
+    out << stamp << "  " << line << "\n";
+}
+
+std::string Hex(uint32_t value, int digits = 2) {
+    char buffer[16];
+    std::snprintf(buffer, sizeof buffer, "%0*X", digits, value);
+    return buffer;
+}
+
+std::string Describe(const std::vector<uint8_t>& kinds) {
+    std::string text;
+    for (uint8_t k : kinds) text += (text.empty() ? "" : ", ") + std::string(Name(k));
+    return text.empty() ? "(personne)" : text;
+}
+
+void Save() {
+    std::ofstream out(Folder() / "state.txt", std::ios::trunc);
+    if (!out) return;
+    out << "# Nuzlocke de l'Univers subspatial. Supprime ce fichier pour commencer un nouveau run.\n";
+    out << "seed " << g_run.seed << "\n";
+    out << "lost " << (g_run.lost ? 1 : 0) << "\n";
+    for (uint8_t k : kPool)
+        out << "fighter " << Hex(k) << " " << Hex(g_run.map[k]) << " " << int(g_run.status[k])
+            << "   # " << Name(k) << " -> " << Name(g_run.map[k]) << " (" << kStatusNames[g_run.status[k]] << ")\n";
+    out << "zones";
+    for (uint32_t z : g_run.zones) out << " " << Hex(z, 4);
+    out << "\n";
+}
+
+void NewRun() {
+    g_run = Run{};
+    g_run.seed = static_cast<uint64_t>(std::chrono::system_clock::now().time_since_epoch().count());
+    g_run.rng.seed(g_run.seed);
+    std::array<uint8_t, kPool.size()> shuffled = kPool;
+    std::shuffle(shuffled.begin(), shuffled.end(), g_run.rng);
+    for (size_t i = 0; i < kPool.size(); ++i) g_run.map[kPool[i]] = shuffled[i];
+    g_run.loaded = true;
+    Save();
+    Log("nouveau run, graine " + std::to_string(g_run.seed));
+}
+
+void Load() {
+    std::ifstream in(Folder() / "state.txt");
+    if (!in) { NewRun(); return; }
+    Run run;
+    bool haveMap = false;
+    std::string line;
+    while (std::getline(in, line)) {
+        std::istringstream words(line);
+        std::string key;
+        words >> key;
+        if (key == "seed") words >> run.seed;
+        else if (key == "lost") { int v = 0; words >> v; run.lost = v != 0; }
+        else if (key == "fighter") {
+            std::string from, to;
+            int status = 0;
+            words >> from >> to >> status;
+            const uint8_t f = uint8_t(std::stoul(from, nullptr, 16)), t = uint8_t(std::stoul(to, nullptr, 16));
+            if (Canonical(f) == f && Canonical(t) == t && f < 0x40) {
+                run.map[f] = t;
+                run.status[f] = uint8_t(std::clamp(status, 0, 3));
+                haveMap = true;
+            }
+        } else if (key == "zones") {
+            std::string z;
+            while (words >> z) run.zones.insert(uint32_t(std::stoul(z, nullptr, 16)));
+        }
+    }
+    if (!haveMap) { NewRun(); return; }
+    // Draws after a restart only need to be random, not reproducible.
+    run.rng.seed(run.seed ^ static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count()));
+    run.loaded = true;
+    g_run = std::move(run);
+    Log("run repris, graine " + std::to_string(g_run.seed) + (g_run.lost ? " (RUN PERDU)" : ""));
+}
+
+bool Read8(uint32_t a, uint8_t& v) {
+    try { v = Memory::Read8(a); return true; } catch (const Memory::AccessViolation&) { return false; }
+}
+bool Write8(uint32_t a, uint8_t v) {
+    try { Memory::Write8(a, v); return true; } catch (const Memory::AccessViolation&) { return false; }
+}
+bool PlausiblePointer(uint32_t p) {
+    return (p >= 0x80000000u && p < 0x81800000u) || (p >= 0x90000000u && p < 0x94000000u);
+}
+
+// True while the Subspace Emissary's sequence (sqAdventure) runs.
+bool InAdventure() {
+    uint32_t p = 0;
+    if (!Memory::TryRead32(kSequenceRoot, p) || !PlausiblePointer(p)) return false;
+    if (!Memory::TryRead32(p + 0x10, p) || !PlausiblePointer(p)) return false;
+    if (!Memory::TryRead32(p, p) || !PlausiblePointer(p)) return false;
+    if (!Memory::TryRead32(p, p) || !PlausiblePointer(p)) return false;
+    char name[12] = {};
+    for (int i = 0; i < 11; ++i) {
+        uint8_t c = 0;
+        if (!Read8(p + i, c)) return false;
+        name[i] = char(c);
+        if (!c) break;
+    }
+    return std::string(name).rfind("sqAdventure", 0) == 0;
+}
+
+bool AdvData(uint32_t& adv) {
+    uint32_t global = 0;
+    if (!Memory::TryRead32(kGameGlobal, global) || !PlausiblePointer(global)) return false;
+    return Memory::TryRead32(global + 0x30, adv) && PlausiblePointer(adv);
+}
+
+bool ReadTeam(uint32_t adv, Team& team) {
+    uint8_t v = 0;
+    if (!Read8(adv + kSelCount, team.selCount) || team.selCount >= kMaxSel) return false;
+    if (!Read8(adv + kSelIds + kMaxSel - 1, v)) return false;
+    team.marked = v == kMark;
+    if (!Read8(adv + kStockCount, v)) return false;
+    team.stockCount = int8_t(v);
+    if (team.stockCount < 0 || team.stockCount > kMaxStocks) return false;
+    for (int i = 0; i < team.selCount; ++i) if (!Read8(adv + kSelIds + i, team.sel[i])) return false;
+    for (int i = 0; i < team.stockCount; ++i) if (!Read8(adv + kStocks + 8 * i + 4, team.stock[i])) return false;
+    return true;
+}
+
+bool WriteTeam(uint32_t adv, const std::vector<uint8_t>& kinds) {
+    const int n = int(kinds.size());
+    bool ok = Write8(adv + kSelCount, uint8_t(n)) && Write8(adv + kSelIndex, 0);
+    for (int i = 0; i < kMaxSel; ++i) ok = ok && Write8(adv + kSelIds + i, i < n ? kinds[i] : 0xFF);
+    ok = ok && Write8(adv + kSelIds + kMaxSel - 1, kMark);
+    for (int i = 0; i < kMaxStocks; ++i) {
+        ok = ok && Memory::TryWrite32(adv + kStocks + 8 * i, i < n ? 0u : 0xFFFFFFFFu);
+        ok = ok && Write8(adv + kStocks + 8 * i + 4, i < n ? kinds[i] : 0xFF);
+    }
+    return ok && Write8(adv + kStockCount, uint8_t(n)) && Write8(adv + kStockCount2, uint8_t(n));
+}
+
+// The story fighter a fighter of ours stands for (the permutation's inverse).
+uint8_t StoryFighterOf(uint8_t ours) {
+    const uint8_t c = Canonical(ours);
+    for (uint8_t k : kPool) if (g_run.map[k] == c) return k;
+    return 0xFF;
+}
+
+// While a level plays: lives lost show up as stock entries dropped from the front.
+bool HandleLostLives(const Team& before, const Team& now) {
+    // One life at a time: several entries gone in one frame is the game resetting the list.
+    const int dropped = before.stockCount - now.stockCount;
+    if (dropped != 1 || now.selCount != before.selCount) return false;
+    for (int i = 0; i < now.stockCount; ++i)
+        if (now.stock[i] != before.stock[i + dropped]) return false;
+    for (int i = 0; i < dropped; ++i) {
+        const uint8_t story = StoryFighterOf(before.stock[i]);
+        if (story == 0xFF) continue;
+        g_run.status[story] = Dead;
+        Log(std::string("MORT : ") + Name(g_run.map[story]) + " (a la place de " + Name(story) + ")");
+    }
+    Save();
+    return true;
+}
+
+void HandleNewTeam(uint32_t adv, const Team& team) {
+    uint32_t levelId = 0;
+    Memory::TryRead32(adv + kLevelId, levelId);
+    const uint32_t zone = levelId >> 24;
+
+    std::vector<uint8_t> story, raw;
+    for (int i = 0; i < team.selCount; ++i) {
+        raw.push_back(team.sel[i]);
+        const uint8_t c = Canonical(team.sel[i]);
+        if (c != 0xFF && std::find(story.begin(), story.end(), c) == story.end()) story.push_back(c);
+    }
+    if (story.empty()) return;  // a team with only special fighters (none in the pool): leave it
+    Log("niveau " + Hex(levelId, 8) + " : l'histoire donne " + Describe(raw));
+
+    // One recruit per level among the fighters met for the first time.
+    std::vector<uint8_t> fresh;
+    for (uint8_t k : story) if (g_run.status[k] == Unknown) fresh.push_back(k);
+    if (!fresh.empty()) {
+        const bool canRecruit = g_run.zones.insert(zone).second;
+        size_t pick = fresh.size();
+        if (canRecruit) pick = std::uniform_int_distribution<size_t>(0, fresh.size() - 1)(g_run.rng);
+        for (size_t i = 0; i < fresh.size(); ++i) {
+            const uint8_t k = fresh[i];
+            g_run.status[k] = (i == pick) ? Recruited : Missed;
+            Log(std::string(i == pick ? "RECRUE : " : "rate : ") + Name(g_run.map[k]) + " (a la place de " + Name(k) + ")");
+        }
+    }
+
+    std::vector<uint8_t> ours;
+    for (uint8_t k : story) if (g_run.status[k] == Recruited) ours.push_back(g_run.map[k]);
+    if (ours.empty()) {
+        g_run.lost = true;
+        Save();
+        Log("RUN PERDU : plus aucun personnage vivant pour ce niveau. Supprime state.txt pour recommencer.");
+        return;
+    }
+    if (!WriteTeam(adv, ours)) { Log("erreur : impossible d'ecrire l'equipe"); return; }
+
+    // The first fighter may already sit in the match setup (gmGlobalModeMelee player 1).
+    uint32_t global = 0, melee = 0;
+    if (Memory::TryRead32(kGameGlobal, global) && Memory::TryRead32(global + 0x08, melee) && PlausiblePointer(melee)) {
+        uint8_t first = 0;
+        if (Read8(melee + 0x98, first) && Canonical(first) == Canonical(raw.front()))
+            Write8(melee + 0x98, ours.front());
+    }
+    Save();
+    Log("equipe : " + Describe(ours));
+}
+
+} // namespace
+
+void OnFrame() noexcept {
+    try {
+        if (DetClock::Enabled()) return;  // online play: every game must stay identical
+        if (g_frame++ % 300 == 0) {
+            std::error_code ec;
+            const bool enabled = fs::is_directory(Folder(), ec);
+            if (enabled && !g_enabled) Log("active");
+            g_enabled = enabled;
+        }
+        if (!g_enabled) return;
+        if (!InAdventure()) { g_haveLast = false; return; }
+        if (!g_run.loaded) Load();
+        if (g_run.lost) return;
+
+        uint32_t adv = 0;
+        Team team;
+        if (!AdvData(adv) || !ReadTeam(adv, team)) return;
+        if (g_haveLast && team == g_last) return;
+
+        if (!team.marked) {
+            // The game wrote a team (or this is a team it wrote before this mod was running).
+            if (team.selCount > 0) {
+                HandleNewTeam(adv, team);
+                ReadTeam(adv, team);
+            }
+        } else if (g_haveLast && !HandleLostLives(g_last, team)) {
+            std::vector<uint8_t> sel(team.sel.begin(), team.sel.begin() + team.selCount);
+            Log("changement d'equipe non interprete, laisse tel quel : " + Describe(sel) +
+                " (vies : " + std::to_string(team.stockCount) + ")");
+        }
+        g_haveLast = true;
+        g_last = team;
+    } catch (...) {
+        // Never take the game down: a failure here only means no nuzlocke this frame.
+    }
+}
+
+} // namespace SseNuzlocke

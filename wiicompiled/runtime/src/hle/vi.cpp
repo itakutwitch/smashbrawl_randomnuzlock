@@ -1,6 +1,7 @@
 #include <vector>
 #include "guest_code_patch.h"
 #include "hle/gecko.h"
+#include "hle/sse_nuzlocke.h"
 #include "save_states.h"
 #include "frame_input.h"
 #include "det_hash.h"
@@ -1361,6 +1362,7 @@ extern "C" void VISetNextFrameBuffer_HLE_801baab8(CpuContext* ctx)
     ViSetR3(ctx, 0);
     SaveStates::FrameBoundary();  // a save or load the player asked for: here, between two frames
     Gecko::RunVbiHook(ctx);  // a Gecko code handler hooked at this function's blr
+    SseNuzlocke::OnFrame();  // the Subspace Emissary nuzlocke (only with UserData\Nuzlocke)
 }
 PPC_NATIVE_OVERRIDE_VOID(801E99C4, VISetNextFrameBuffer_HLE_801baab8, (CpuContext* ctx), (ctx));
 
