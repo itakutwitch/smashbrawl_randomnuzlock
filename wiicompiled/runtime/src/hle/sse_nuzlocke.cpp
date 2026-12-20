@@ -171,6 +171,12 @@ constexpr const char* kCheat[] = {
     "896C0004 280B00FF",
     "41820008 99710000",
     "38000000 00000000",
+    // Level start (sora_scene fn_1_2EFF8): the game adds a generic life to the team. Not to a
+    // team of this mod (marked): reading 0x62 as the count of lives makes the game skip it.
+    "C26EA638 00000003",
+    "88A405FA 898402DD",
+    "280C00FE 40820008",
+    "38A00062 00000000",
     nullptr};
 constexpr uint32_t kCodeListSlot = 0x80001804u;  // the code handler's code list address
 constexpr uint32_t kTableMagic = 0x4E555A4Cu;     // "NUZL", after the hook's bl
@@ -357,32 +363,6 @@ bool ReadTeam(uint32_t adv, Team& team) {
 
 // The scene playing now (kept by OnFrame).
 std::string g_scene;
-
-// The game adds generic lives (state 1, no fighter) to a level's team when the level loads, the
-// extra lives of the normal game. The rule is one life per fighter: drop them before the fight
-// builds its lives, never during a fight (a 1-Up picked up there is left to the game).
-int StripGenericLives(uint32_t adv) {
-    uint8_t v = 0;
-    if (!Read8(adv + kStockCount, v)) return 0;
-    const int count = int8_t(v);
-    if (count <= 0 || count > kMaxStocks) return 0;
-    std::vector<std::pair<uint32_t, uint8_t>> keep;
-    for (int i = 0; i < count; ++i) {
-        uint32_t state = 0;
-        uint8_t kind = 0xFF;
-        if (!Memory::TryRead32(adv + kStocks + 8 * i, state) || !Read8(adv + kStocks + 8 * i + 4, kind)) return 0;
-        if (state != 1) keep.emplace_back(state, kind);
-    }
-    const int removed = count - int(keep.size());
-    if (removed == 0) return 0;
-    for (int i = 0; i < count; ++i) {
-        const bool used = i < int(keep.size());
-        Memory::TryWrite32(adv + kStocks + 8 * i, used ? keep[i].first : 0xFFFFFFFFu);
-        Write8(adv + kStocks + 8 * i + 4, used ? keep[i].second : 0xFF);
-    }
-    Write8(adv + kStockCount, uint8_t(keep.size()));
-    return removed;
-}
 
 // Every fighter in the list of selected fighters (the order they come in), the ones after the
 // first in the stock entries: one life each.
@@ -685,13 +665,6 @@ void OnFrame() noexcept {
         } else if (g_haveLast && !HandleLostLives(g_last, team)) {
             std::vector<uint8_t> sel(team.sel.begin(), team.sel.begin() + team.selCount);
             std::vector<uint8_t> stocks(team.stock.begin(), team.stock.begin() + team.stockCount);
-            if (sel == g_ours && g_choice == Nuzlocke && g_scene != "scMelee") {
-                if (const int removed = StripGenericLives(adv)) {
-                    Log("vies supplementaires du jeu retirees : " + std::to_string(removed));
-                    ReadTeam(adv, team);
-                    stocks.assign(team.stock.begin(), team.stock.begin() + team.stockCount);
-                }
-            }
             if (sel == g_ours) {
                 // The game rebuilt the lives when the fight started (one life per fighter with the hook).
                 Log("vies en jeu : " + std::to_string(team.stockCount + 1) + " (" + Describe(stocks) + " en reserve)");
