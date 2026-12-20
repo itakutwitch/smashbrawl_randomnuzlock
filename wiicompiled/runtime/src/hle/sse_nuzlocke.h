@@ -9,7 +9,7 @@ void OnFrame() noexcept;
 void DrawOverlay() noexcept;
 // The Gecko code the mod needs (added to the cheats and switched on while UserData\Nuzlocke exists):
 // the fighters a level imposes are swapped for their stand-ins the moment the game sets them.
-inline constexpr const char* kCheatName = "Nuzlocke SSE v1 (ne pas desactiver)";
+inline constexpr const char* kCheatName = "Nuzlocke SSE v2 (ne pas desactiver)";
 const char* const* CheatLines();  // the code's lines, ended by nullptr
 bool FolderExists();
 }

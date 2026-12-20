@@ -2,7 +2,7 @@
 //
 // Rules (iTaKu's nuzlocke):
 //   * Every story character is replaced by another one, the same one for the whole run
-//     (a random permutation of the 36 fighters, drawn when the run starts).
+//     (a random permutation of the 36 fighters, drawn when the run starts: a fighter may draw itself).
 //   * The number of characters a level gives you and the story itself are unchanged.
 //   * One recruit per level ("zone"): when a level brings in characters you have never had,
 //     one of them, drawn at random, is recruited; the others are missed for the whole run.
@@ -20,7 +20,8 @@
 // (sora_scene, 0x806EC000) and Project+Ex's Subspace codes:
 //   +0x2B4 u8      number of selected fighters
 //   +0x2B5 u8      index of the next one to come in
-//   +0x2B9 u8[39]  their gmCharacterKind, 0xFF when unused
+//   +0x2B9 u8[37]  their gmCharacterKind, 0xFF when unused
+//   +0x2DE/+0x2DF  the form players 1 and 2 last chose (Sheik, Zero Suit Samus...): left alone
 //   +0x2E0         99 stock entries of 8 bytes: s32 state (0 used, -1 free), u8 kind
 //   +0x5FA s8      number of stock entries in use (the lives left)
 //   +0x5FB s8      same count, kept by setSelChar
@@ -28,7 +29,7 @@
 //                  level of the map (0300 then 0301 for the next one): the "zone"
 // A level's team is a fresh write of these lists (from the selection screen or the story).
 // The game clears the whole list of selected fighters when it writes one, so this mod leaves a
-// mark in the list's last slot (never used: no team has 39 fighters) to recognise its own team.
+// mark in the list's last slot (never used: no team has 37 fighters) to recognise its own team.
 // The fighter in play is not in the stock entries: they hold the ones still to come, so a team
 // of n fighters is written with n-1 entries (one life per fighter). When a life is lost the game
 // drops the first entry and that fighter comes in: the one that was in play is dead. The game
@@ -77,8 +78,8 @@ constexpr uint32_t kSequenceRoot = 0x805B50ACu; // gfSceneManager* (as Project+ 
 
 constexpr uint32_t kSelCount = 0x2B4, kSelIndex = 0x2B5, kSelIds = 0x2B9;
 constexpr uint32_t kStocks = 0x2E0, kStockCount = 0x5FA, kStockCount2 = 0x5FB, kLevelId = 0x620;
-constexpr int kMaxSel = 39, kMaxStocks = 99;
-constexpr uint8_t kMark = 0xFE;  // in the last slot of the selected fighters: this mod wrote the team
+constexpr int kMaxSel = 37, kMaxStocks = 99;  // +0x2DE/+0x2DF after the list: players 1 and 2's forms, kept
+constexpr uint8_t kMark = 0xFE;  // in the list's last slot (+0x2DD): this mod wrote the team
 
 // The 36 fighters the permutation draws from (gmCharacterKind). Sheik, the Ice Climbers' halves
 // and the Pokemon Trainer's three Pokemon are folded into one entry each (see Canonical).
@@ -144,7 +145,7 @@ constexpr const char* kCheat[] = {
     "41810024 7FCB0775",
     "4080001C 3D80805A",
     "818C00E0 818C0030",
-    "896C02DF 280B00FE",
+    "896C02DD 280B00FE",
     "41820070 48000049",
     "4E555A4C FFFFFFFF",
     "FFFFFFFF FFFFFFFF",

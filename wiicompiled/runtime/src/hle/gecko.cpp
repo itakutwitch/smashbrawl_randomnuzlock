@@ -265,8 +265,14 @@ void LoadCheats() {
         g_cheats = merged.cheats;
     }
     if (nuzlockeOn) {
-        for (auto& cheat : g_cheats)
-            if (cheat.name == SseNuzlocke::kCheatName && cheat.usable && !cheat.enabled) { cheat.enabled = true; SaveCheats(); }
+        bool changed = false;
+        for (auto& cheat : g_cheats) {
+            const bool current = cheat.name == SseNuzlocke::kCheatName;
+            const bool older = !current && cheat.name.rfind("Nuzlocke SSE v", 0) == 0;  // an older version: same hook site
+            if (current && cheat.usable && !cheat.enabled) { cheat.enabled = true; changed = true; }
+            if (older && cheat.enabled) { cheat.enabled = false; changed = true; }
+        }
+        if (changed) SaveCheats();
     }
 }
 
