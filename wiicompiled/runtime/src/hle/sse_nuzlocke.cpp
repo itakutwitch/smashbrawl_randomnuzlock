@@ -56,6 +56,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
@@ -71,6 +72,7 @@
 #include <aurora/imgui.h>
 
 #include "det_clock.h"
+#include "guest_code_patch.h"
 #include "netplay/menu_kit.h"
 #include "memory.h"
 #include "runtime_config.h"
@@ -147,7 +149,7 @@ struct Team {
 };
 
 constexpr const char* kCheat[] = {
-    "*Nuzlocke de l'Univers subspatial : remplace les personnages que l'histoire impose, une vie par personnage.",
+    "*Nuzlocke de l'Univers subspatial : remplace les personnages que l'histoire impose.",
     "C26EB2EC 00000014",
     "816F0014 2C0B0000",
     "41810024 7FCB0775",
@@ -169,17 +171,6 @@ constexpr const char* kCheat[] = {
     "896C0004 280B00FF",
     "41820008 99710000",
     "38000000 00000000",
-    // Lives: sora_adv_stage (fn_40_1048C, at its home 0x9411A3A0) rebuilds the stock entries when
-    // a fight starts and adds a generic life for each one it counted; for a team of this mod
-    // (mark in +0x2DD) it counts none, so every fighter has one life.
-    "4A000000 94000000",
-    "D212A944 00000005",
-    "381B0001 3D80805A",
-    "818C00E0 818C0030",
-    "898C02DD 280C00FE",
-    "40820008 7F60DB78",
-    "60000000 00000000",
-    "E0000000 80008000",
     nullptr};
 constexpr uint32_t kCodeListSlot = 0x80001804u;  // the code handler's code list address
 constexpr uint32_t kTableMagic = 0x4E555A4Cu;     // "NUZL", after the hook's bl
@@ -550,6 +541,29 @@ void UpdateTable() {
     g_tableWritten = true;
 }
 
+// One life per fighter: when a fight starts, sora_adv_stage (fn_40_1048C, at its home in this port)
+// rebuilds the stock entries and adds one generic life (the same fighter again) per one it counted,
+// with `addi r0, r27, 1` at 0x9412A944. While the nuzlocke runs, that instruction becomes
+// `mr r0, r27`: no generic life. The port's code-patch guard sees the change and runs the function
+// in its interpreter; a normal game gets the original back. Recorded as a patch, so the port writes
+// it back when it links the module again (each load), before its code runs.
+constexpr uint32_t kLivesSite = 0x9412A944u, kLivesOriginal = 0x381B0001u, kLivesPatched = 0x7F60DB78u;
+
+void UpdateLivesPatch(bool on) {
+    uint32_t word = 0;
+    if (!Memory::TryRead32(kLivesSite, word)) return;
+    const uint32_t want = on ? kLivesPatched : kLivesOriginal;
+    if (word == want || (word != kLivesOriginal && word != kLivesPatched)) return;  // done, or not the module's code
+    if (!Memory::TryWrite32(kLivesSite, want)) return;
+    // Known to the port as a patch, so linking the module again (each load) writes it back at once.
+    uint32_t raw = 0;
+    std::memcpy(&raw, Memory::GetPointer(kLivesSite, 4), 4);  // the word as the guest stores it
+    GuestCodePatch::RecordPatch(kLivesSite, raw);
+    GuestCodePatch::NoteWrite(kLivesSite);
+    GuestCodePatch::Sync();
+    Log(on ? "vies : une par personnage (code du jeu modifie)" : "vies : comme le jeu normal");
+}
+
 } // namespace
 
 const char* const* CheatLines() { return kCheat; }
@@ -571,9 +585,10 @@ void OnFrame() noexcept {
         if (!g_enabled) return;
         const bool wasInAdventure = g_inAdventure;
         g_inAdventure = InAdventure();
-        if (!g_inAdventure) { g_haveLast = false; g_choice = Ask; return; }
+        if (!g_inAdventure) { g_haveLast = false; g_choice = Ask; UpdateLivesPatch(false); return; }
         if (!wasInAdventure) g_choice = Ask;  // every start of the Subspace Emissary asks again
         if (!g_run.loaded) Load();
+        UpdateLivesPatch(g_choice == Nuzlocke && !g_run.lost);
         if (g_choice != Nuzlocke) {
             // Waiting for the answer, or a normal game: the hook changes nobody, no team is touched.
             const bool lost = g_run.lost;
