@@ -8,6 +8,8 @@
 //     one of them, drawn at random, is recruited; the others are missed for the whole run.
 //   * A character that loses its life is dead for the rest of the run.
 //   * A dead or missed character's place stays empty: one life less for that level.
+//   * Each time the Subspace Emissary starts, a question on screen: play the nuzlocke or a normal
+//     game (the mod then changes nothing until the Subspace Emissary is left).
 //   * No living character for a level: the run is lost (the mod stops changing the game).
 //   * Every new Subspace Emissary game is a new run with a new draw: a team written for the
 //     story's first step (level id 0x01......) once the run has gone past it, or is lost.
@@ -55,6 +57,7 @@
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <atomic>
 #include <map>
 #include <mutex>
 #include <random>
@@ -66,6 +69,7 @@
 #include <aurora/imgui.h>
 
 #include "det_clock.h"
+#include "netplay/menu_kit.h"
 #include "memory.h"
 #include "runtime_config.h"
 #include "runtime_log.h"
@@ -180,6 +184,11 @@ int g_reserve = 0;            // lives it should have left after the one in play
 uint32_t g_frame = 0;
 bool g_enabled = false;
 bool g_inAdventure = false;
+
+// The question asked when the Subspace Emissary starts.
+enum Choice : int { Ask = 0, Nuzlocke = 1, Normal = 2 };
+std::atomic<int> g_choice{Ask};
+int g_promptFocus = 0;  // 0: nuzlocke, 1: normal game
 
 // The "run lost" screen: full screen for a while when the run is lost, then a small banner.
 constexpr int kLostScreenFrames = 60 * 20;
@@ -423,14 +432,19 @@ void HandleNewTeam(uint32_t adv, const Team& team) {
         if (c != 0xFF && std::find(story.begin(), story.end(), c) == story.end()) story.push_back(c);
     }
     if (story.empty()) return;  // a team with only special fighters (none in the pool): leave it
-    Log("niveau " + Hex(levelId, 8) + " : l'histoire donne " + Describe(raw));
+
+    // Everyone in the list is playable (step 03: Kirby and the princess saved, as in the game).
+    std::vector<uint8_t> playable = story, stockKinds(team.stock.begin(), team.stock.begin() + team.stockCount);
+    Log("niveau " + Hex(levelId, 8) + " : l'histoire donne " + Describe(raw) + " (vies du jeu : " + Describe(stockKinds) + ")");
 
     // The selection screen writes only the fighters picked there (one, with the level's lives): every
-    // fighter the level offered stays playable, the ones picked first.
+    // fighter the level let you play stays playable, the ones picked first.
     std::vector<uint8_t>& offered = g_offered[zone];
     for (uint8_t k : offered)
+        if (std::find(playable.begin(), playable.end(), k) == playable.end()) playable.push_back(k);
+    offered = playable;
+    for (uint8_t k : playable)
         if (std::find(story.begin(), story.end(), k) == story.end()) story.push_back(k);
-    offered = story;
 
     constexpr uint8_t kMario = 0x00, kKirby = 0x06;
     const bool opening = std::none_of(kPool.begin(), kPool.end(), [](uint8_t k) { return g_run.status[k] == Recruited; });
@@ -462,9 +476,9 @@ void HandleNewTeam(uint32_t adv, const Team& team) {
     }
 
     std::vector<uint8_t> ours;
-    for (uint8_t k : story)
+    for (uint8_t k : playable)
         if (g_run.status[k] == Recruited || (marioGuest && k == kMario)) ours.push_back(g_run.map[k]);
-    if (marioGuest && std::find(story.begin(), story.end(), kMario) != story.end())
+    if (marioGuest && std::find(playable.begin(), playable.end(), kMario) != playable.end())
         Log(std::string("invite : ") + Name(g_run.map[kMario]) + " (a la place de Mario, en attendant Kirby)");
     if (ours.empty()) {
         g_run.lost = true;
@@ -517,10 +531,14 @@ void UpdateTable() {
         }
         if (standIn == 0xFF)
             for (uint8_t k : kPool) if (g_run.status[k] == Recruited) { standIn = g_run.map[k]; break; }
+        // A fighter met for the first time in a level whose recruit is already drawn (Peach against the
+        // Primids, after Kirby) will be missed: no stand-in of its own either.
+        uint32_t adv = 0, level = 0;
+        const bool recruitTaken = AdvData(adv) && Memory::TryRead32(adv + kLevelId, level) && g_run.zones.count(level >> 16) != 0;
         for (uint8_t k = 0; k < 0x40; ++k) {
             const uint8_t c = Canonical(k);
             if (c == 0xFF) continue;
-            const bool gone = g_run.status[c] == Missed || g_run.status[c] == Dead;
+            const bool gone = g_run.status[c] == Missed || g_run.status[c] == Dead || (g_run.status[c] == Unknown && recruitTaken);
             table[k] = gone ? standIn : g_run.map[c];
         }
     }
@@ -549,9 +567,20 @@ void OnFrame() noexcept {
             g_enabled = enabled;
         }
         if (!g_enabled) return;
+        const bool wasInAdventure = g_inAdventure;
         g_inAdventure = InAdventure();
-        if (!g_inAdventure) { g_haveLast = false; return; }
+        if (!g_inAdventure) { g_haveLast = false; g_choice = Ask; return; }
+        if (!wasInAdventure) g_choice = Ask;  // every start of the Subspace Emissary asks again
         if (!g_run.loaded) Load();
+        if (g_choice != Nuzlocke) {
+            // Waiting for the answer, or a normal game: the hook changes nobody, no team is touched.
+            const bool lost = g_run.lost;
+            g_run.lost = true;  // UpdateTable leaves every fighter alone for a lost run
+            UpdateTable();
+            g_run.lost = lost;
+            g_haveLast = false;
+            return;
+        }
 
         // The game over screen: the fighter that was in play has lost the last life.
         static std::string scene;
@@ -615,9 +644,74 @@ void OnFrame() noexcept {
     }
 }
 
+bool PromptOpen() noexcept { return g_enabled && g_inAdventure && g_choice == Ask; }
+
+namespace {
+void DrawPrompt() {
+    const ImGuiViewport* viewport = ImGui::GetMainViewport();
+    const float scale = std::max(1.0f, viewport->Size.y / 720.0f);
+    const MenuKit::Nav nav = MenuKit::ReadNav();
+    if (nav.left || nav.up) g_promptFocus = 0;
+    if (nav.right || nav.down) g_promptFocus = 1;
+    int chosen = nav.confirm ? g_promptFocus : -1;
+
+    ImGui::SetNextWindowPos(viewport->Pos);
+    ImGui::SetNextWindowSize(viewport->Size);
+    ImGui::SetNextWindowBgAlpha(0.88f);
+    ImGui::SetNextWindowFocus();
+    if (ImGui::Begin("NuzlockeChoix", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoSavedSettings |
+                                                   ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoMove)) {
+        auto centered = [&](const std::string& text, float fontScale, ImVec4 color) {
+            ImGui::SetWindowFontScale(scale * fontScale);
+            const ImVec2 size = ImGui::CalcTextSize(text.c_str());
+            ImGui::SetCursorPosX((viewport->Size.x - size.x) * 0.5f);
+            ImGui::TextColored(color, "%s", text.c_str());
+        };
+        const ImVec4 gold(1.0f, 0.82f, 0.35f, 1.0f), white(1, 1, 1, 1), grey(0.75f, 0.75f, 0.75f, 1.0f);
+        ImGui::SetCursorPosY(viewport->Size.y * 0.25f);
+        centered("UNIVERS SUBSPATIAL", 3.0f, gold);
+        ImGui::Dummy(ImVec2(0, 16.0f * scale));
+        centered("Comment veux-tu jouer ?", 1.6f, white);
+        ImGui::Dummy(ImVec2(0, 8.0f * scale));
+        std::string run = "Pas de run en cours : un tirage sera fait au premier niveau.";
+        if (g_run.loaded && !g_run.lost) {
+            int alive = 0;
+            for (uint8_t k : kPool) alive += g_run.status[k] == Recruited;
+            if (std::any_of(kPool.begin(), kPool.end(), [](uint8_t k) { return g_run.status[k] != Unknown; }))
+                run = "Run en cours : " + std::to_string(alive) + " recrue(s) en vie. Une nouvelle partie refait le tirage.";
+        }
+        centered(run, 1.1f, grey);
+        ImGui::Dummy(ImVec2(0, 30.0f * scale));
+
+        ImGui::SetWindowFontScale(scale * 1.5f);
+        const char* labels[2] = {"Nuzlocke randomizer", "Partie normale"};
+        const float width = 320.0f * scale, height = 64.0f * scale, gap = 40.0f * scale;
+        ImGui::SetCursorPosX((viewport->Size.x - 2 * width - gap) * 0.5f);
+        for (int i = 0; i < 2; ++i) {
+            if (i == 1) ImGui::SameLine(0, gap);
+            const bool focused = g_promptFocus == i;
+            ImGui::PushStyleColor(ImGuiCol_Button, focused ? ImVec4(0.85f, 0.45f, 0.10f, 1) : ImVec4(0.17f, 0.20f, 0.31f, 1));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.95f, 0.55f, 0.15f, 1));
+            ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(1.0f, 0.65f, 0.2f, 1));
+            if (ImGui::Button(labels[i], ImVec2(width, height))) chosen = i;
+            if (ImGui::IsItemHovered()) g_promptFocus = i;
+            ImGui::PopStyleColor(3);
+        }
+        ImGui::Dummy(ImVec2(0, 24.0f * scale));
+        centered("Gauche / Droite : choisir    A / Entree : valider", 1.0f, grey);
+    }
+    ImGui::End();
+    if (chosen >= 0) {
+        g_choice = chosen == 0 ? Nuzlocke : Normal;
+        Log(chosen == 0 ? "choix : nuzlocke randomizer" : "choix : partie normale (le mod ne change rien)");
+    }
+}
+} // namespace
+
 void DrawOverlay() noexcept {
     try {
-        if (!g_enabled || !g_run.lost) return;
+        if (PromptOpen()) { DrawPrompt(); return; }
+        if (!g_enabled || !g_run.lost || g_choice != Nuzlocke) return;
         std::lock_guard<std::mutex> lock(g_screenMutex);
         const ImGuiViewport* viewport = ImGui::GetMainViewport();
         const float scale = std::max(1.0f, viewport->Size.y / 720.0f);

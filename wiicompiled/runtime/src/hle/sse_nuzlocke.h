@@ -12,4 +12,7 @@ void DrawOverlay() noexcept;
 inline constexpr const char* kCheatName = "Nuzlocke SSE v2 (ne pas desactiver)";
 const char* const* CheatLines();  // the code's lines, ended by nullptr
 bool FolderExists();
+// The question asked when the Subspace Emissary starts (nuzlocke or a normal game) is on screen:
+// the game's controls wait for the answer.
+bool PromptOpen() noexcept;
 }

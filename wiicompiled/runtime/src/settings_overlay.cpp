@@ -1917,7 +1917,8 @@ void PersistDisplayModeIfChanged() {
 
 void ApplyInputBlockState() {
     const bool blocked = controller_mapping_wizard::IsActive() || g_rebind.active ||
-                         g_exitPromptOpen || g_topBarVisible || StartupScreenVisible() || OnlineMenu::IsOpen();
+                         g_exitPromptOpen || g_topBarVisible || StartupScreenVisible() || OnlineMenu::IsOpen() ||
+                         SseNuzlocke::PromptOpen();
     PADBlockInput(blocked);
     InputBindings::SetInputBlocked(blocked);
 }
