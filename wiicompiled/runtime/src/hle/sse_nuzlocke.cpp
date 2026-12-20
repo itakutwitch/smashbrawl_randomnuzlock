@@ -34,6 +34,13 @@
 // drops the first entry and that fighter comes in: the one that was in play is dead. The game
 // over scene (scAdvGameover) is the last fighter's death.
 //
+// Fighters a level imposes (Pit, Kirby against Petey Piranha...) are not taken from those lists: the
+// game sets them straight into the match setup when the level starts (sqAdventure, 0x806EB2C8..E8),
+// in the same frame. A Gecko hook there (CheatLines below, at 0x806EB2EC) swaps the fighter it set for
+// its stand-in through a table of 64 bytes after the word "NUZL" in the hook; this mod keeps that
+// table filled from the run (0xFF: leave the fighter). The hook does it for imposed fighters, and for
+// a team the game has just written (no mark yet); a team this mod wrote is already its own.
+//
 // State: UserData\Nuzlocke\state.txt (a new game, or deleting it, starts a new run). Log: UserData\Nuzlocke\log.txt.
 
 #include "sse_nuzlocke.h"
@@ -129,6 +136,36 @@ struct Team {
         return true;
     }
 };
+
+constexpr const char* kCheat[] = {
+    "*Nuzlocke de l'Univers subspatial : remplace les personnages que l'histoire impose.",
+    "C26EB2EC 00000014",
+    "816F0014 2C0B0000",
+    "41810024 7FCB0775",
+    "4080001C 3D80805A",
+    "818C00E0 818C0030",
+    "896C02DF 280B00FE",
+    "41820070 48000049",
+    "4E555A4C FFFFFFFF",
+    "FFFFFFFF FFFFFFFF",
+    "FFFFFFFF FFFFFFFF",
+    "FFFFFFFF FFFFFFFF",
+    "FFFFFFFF FFFFFFFF",
+    "FFFFFFFF FFFFFFFF",
+    "FFFFFFFF FFFFFFFF",
+    "FFFFFFFF FFFFFFFF",
+    "FFFFFFFF 7D8802A6",
+    "89710000 280B0040",
+    "40800018 7D8C5A14",
+    "896C0004 280B00FF",
+    "41820008 99710000",
+    "38000000 00000000",
+    nullptr};
+constexpr uint32_t kCodeListSlot = 0x80001804u;  // the code handler's code list address
+constexpr uint32_t kTableMagic = 0x4E555A4Cu;     // "NUZL", after the hook's bl
+uint32_t g_table = 0;                             // the table's guest address (0: not found)
+std::array<uint8_t, 0x40> g_tableShadow{};
+bool g_tableWritten = false;
 
 Run g_run;
 bool g_haveLast = false;
@@ -440,7 +477,43 @@ void HandleNewTeam(uint32_t adv, const Team& team) {
     Log("equipe : " + Describe(ours));
 }
 
+// Finds the hook's table in the code list and fills it: the stand-in of every story fighter while
+// the run goes on, 0xFF (no change) otherwise.
+void UpdateTable() {
+    uint32_t list = 0;
+    uint32_t w = 0;
+    if (g_table && !(Memory::TryRead32(g_table, w) && w == kTableMagic)) { g_table = 0; g_tableWritten = false; }
+    if (!g_table) {
+        if (!Memory::TryRead32(kCodeListSlot, list) || !PlausiblePointer(list)) return;
+        for (uint32_t a = list; a < list + 0x40000u; a += 4) {
+            uint32_t before = 0;
+            if (!Memory::TryRead32(a, w)) break;
+            if (w == kTableMagic && Memory::TryRead32(a - 4, before) && before == 0x48000049u) { g_table = a; break; }
+        }
+        if (!g_table) return;
+        Log("code Gecko trouve");
+    }
+    std::array<uint8_t, 0x40> table;
+    table.fill(0xFF);
+    if (g_run.loaded && !g_run.lost)
+        for (uint8_t k = 0; k < 0x40; ++k) {
+            const uint8_t c = Canonical(k);
+            if (c != 0xFF) table[k] = g_run.map[c];
+        }
+    if (g_tableWritten && table == g_tableShadow) return;
+    for (int i = 0; i < 0x40; ++i) Write8(g_table + 4 + i, table[i]);
+    g_tableShadow = table;
+    g_tableWritten = true;
+}
+
 } // namespace
+
+const char* const* CheatLines() { return kCheat; }
+
+bool FolderExists() {
+    std::error_code ec;
+    return fs::is_directory(Folder(), ec);
+}
 
 void OnFrame() noexcept {
     try {
@@ -470,7 +543,15 @@ void OnFrame() noexcept {
 
         uint32_t adv = 0;
         Team team;
-        if (!AdvData(adv) || !ReadTeam(adv, team)) return;
+        if (!AdvData(adv) || !ReadTeam(adv, team)) { UpdateTable(); return; }
+        // A new game shows in the level id before the team is written: draw now, so the hook
+        // already gives the new stand-ins.
+        if (g_haveLast && team.level != g_last.level && NewGame(team)) {
+            Log("nouvelle partie de l'Univers subspatial : nouveau tirage");
+            NewRun();
+        }
+        if (g_haveLast) g_last.level = team.level;
+        UpdateTable();
         if (g_haveLast && team == g_last) return;
 
         if (!team.marked && team.selCount > 0 && NewGame(team)) {

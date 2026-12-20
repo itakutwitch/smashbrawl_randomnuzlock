@@ -13,6 +13,7 @@
 // up on its next frame. Never in online play (every player must run the same game).
 
 #include "gecko.h"
+#include "sse_nuzlocke.h"
 
 #include "abi_bridge.h"
 #include "det_clock.h"
@@ -243,6 +244,18 @@ void LoadCheats() {
         mine.lines.insert(mine.lines.end(), shipped.lines.begin() + static_cast<std::ptrdiff_t>(shipped.spans[i].first),
                           shipped.lines.begin() + static_cast<std::ptrdiff_t>(shipped.spans[i].second));
     }
+    // The Subspace Emissary nuzlocke (UserData\Nuzlocke): its hook is a code of this list, always on.
+    bool nuzlockeOn = false;
+    if (SseNuzlocke::FolderExists()) {
+        const auto isNuzlocke = [](const Gecko::Cheat& c) { return c.name == SseNuzlocke::kCheatName; };
+        if (!std::any_of(mine.cheats.begin(), mine.cheats.end(), isNuzlocke)) {
+            if (!added) mine.lines.push_back("[Gecko]");
+            added = true;
+            mine.lines.push_back(std::string("$") + SseNuzlocke::kCheatName);
+            for (const char* const* line = SseNuzlocke::CheatLines(); *line; ++line) mine.lines.push_back(*line);
+        }
+        nuzlockeOn = true;
+    }
     g_cheatFileLines = std::move(mine.lines);
     g_cheats = std::move(mine.cheats);
     if (added) {
@@ -250,6 +263,10 @@ void LoadCheats() {
         const CheatFile merged = ReadCheatFile(CheatFilePath());
         g_cheatFileLines = merged.lines;
         g_cheats = merged.cheats;
+    }
+    if (nuzlockeOn) {
+        for (auto& cheat : g_cheats)
+            if (cheat.name == SseNuzlocke::kCheatName && cheat.usable && !cheat.enabled) { cheat.enabled = true; SaveCheats(); }
     }
 }
 
