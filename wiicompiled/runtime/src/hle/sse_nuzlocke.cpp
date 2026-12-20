@@ -629,7 +629,20 @@ std::vector<uint8_t> VisualChoices() {
             if (!Memory::TryRead32(a, w)) continue;
             if (w == obj && PlausibleVisualTask(a - kVisParam)) { task = a - kVisParam; break; }
         }
-        if (task) Log("choix de l'aventure : ecran trouve (" + Hex(task, 8) + ")");
+        if (task) {
+            // What the screen holds, for the log: the count and the first entries of the list.
+            uint32_t count = 0, cursor = 0;
+            Memory::TryRead32(task + kVisCount, count);
+            Memory::TryRead32(task + kVisCursor, cursor);
+            std::string entries;
+            for (uint32_t i = 0; i < 6; ++i) {
+                std::string e;
+                for (uint32_t b = 0; b < 0x14; b += 4) { uint32_t w = 0; Memory::TryRead32(task + kVisList + i * 0x14 + b, w); e += Hex(w, 8); }
+                entries += " [" + e + "]";
+            }
+            Log("choix de l'aventure : ecran trouve (" + Hex(task, 8) + "), " + std::to_string(count) + " choix, curseur " +
+                std::to_string(cursor) + ", liste" + entries);
+        }
         else if (!reported) { reported = true; Log("choix de l'aventure : ecran pas encore trouve"); }
     }
     if (!task || !PlausibleVisualTask(task)) return {};
