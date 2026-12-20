@@ -54,6 +54,7 @@
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <mutex>
 #include <random>
 #include <set>
@@ -172,6 +173,7 @@ Run g_run;
 bool g_haveLast = false;
 Team g_last;          // the team as it was after this mod last looked at (or wrote) it
 uint8_t g_active = 0xFF;  // the fighter of ours in play (0xFF: none known)
+std::map<uint32_t, std::vector<uint8_t>> g_offered;  // per level: every story fighter it offered
 std::vector<uint8_t> g_ours;  // the team this mod last wrote
 int g_reserve = 0;            // lives it should have left after the one in play
 uint32_t g_frame = 0;
@@ -226,6 +228,7 @@ void Save() {
 
 void NewRun() {
     g_run = Run{};
+    g_offered.clear();
     g_run.seed = static_cast<uint64_t>(std::chrono::system_clock::now().time_since_epoch().count());
     g_run.rng.seed(g_run.seed);
     std::array<uint8_t, kPool.size()> shuffled = kPool;
@@ -420,6 +423,13 @@ void HandleNewTeam(uint32_t adv, const Team& team) {
     }
     if (story.empty()) return;  // a team with only special fighters (none in the pool): leave it
     Log("niveau " + Hex(levelId, 8) + " : l'histoire donne " + Describe(raw));
+
+    // The selection screen writes only the fighters picked there (one, with the level's lives): every
+    // fighter the level offered stays playable, the ones picked first.
+    std::vector<uint8_t>& offered = g_offered[zone];
+    for (uint8_t k : offered)
+        if (std::find(story.begin(), story.end(), k) == story.end()) story.push_back(k);
+    offered = story;
 
     constexpr uint8_t kMario = 0x00, kKirby = 0x06;
     const bool opening = std::none_of(kPool.begin(), kPool.end(), [](uint8_t k) { return g_run.status[k] == Recruited; });
