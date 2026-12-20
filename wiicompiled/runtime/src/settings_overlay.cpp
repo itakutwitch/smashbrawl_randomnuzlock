@@ -18,6 +18,7 @@ extern "C" uint8_t* aurora_load_png_rgba(const char* path, uint32_t* width, uint
 #include "online_menu.h"
 #include "graphics_info.h"
 #include "hle/gecko.h"
+#include "hle/sse_nuzlocke.h"
 #include "audio_backend.h"
 #include "aurora_events.h"
 #include "controller_button_names.h"
@@ -2328,6 +2329,7 @@ void Draw() noexcept {
     DrawExitPrompt();
     controller_mapping_wizard::Draw();
     DrawNotice();
+    SseNuzlocke::DrawOverlay();
     ApplyInputBlockState();
     DrawControlsPanel();
     DrawStartupScreen();

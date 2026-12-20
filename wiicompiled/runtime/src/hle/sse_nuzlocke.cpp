@@ -41,11 +41,14 @@
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <random>
 #include <set>
 #include <sstream>
 #include <string>
 #include <vector>
+
+#include <aurora/imgui.h>
 
 #include "det_clock.h"
 #include "memory.h"
@@ -126,6 +129,15 @@ bool g_haveLast = false;
 Team g_last;          // the team as it was after this mod last looked at (or wrote) it
 uint32_t g_frame = 0;
 bool g_enabled = false;
+bool g_inAdventure = false;
+
+// The "run lost" screen: full screen for a while when the run is lost, then a small banner.
+constexpr int kLostScreenFrames = 60 * 20;
+std::mutex g_screenMutex;
+int g_lostScreenFrames = 0;
+std::string g_lostReason, g_lostDead, g_lostMissed;
+size_t g_lostZones = 0;
+void ShowLostScreen(bool fullScreen, const std::string& reason);
 
 fs::path Folder() { return RuntimeConfigFile::ApplicationDataDirectory() / "Nuzlocke"; }
 
@@ -210,6 +222,7 @@ void Load() {
     run.loaded = true;
     g_run = std::move(run);
     Log("run repris, graine " + std::to_string(g_run.seed) + (g_run.lost ? " (RUN PERDU)" : ""));
+    if (g_run.lost) ShowLostScreen(false, "Plus aucun personnage vivant pour affronter ce niveau.");
 }
 
 bool Read8(uint32_t a, uint8_t& v) {
@@ -295,6 +308,21 @@ bool HandleLostLives(const Team& before, const Team& now) {
     return true;
 }
 
+std::string ListByStatus(Status status) {
+    std::vector<uint8_t> kinds;
+    for (uint8_t k : kPool) if (g_run.status[k] == status) kinds.push_back(g_run.map[k]);
+    return kinds.empty() ? "personne" : Describe(kinds);
+}
+
+void ShowLostScreen(bool fullScreen, const std::string& reason) {
+    std::lock_guard<std::mutex> lock(g_screenMutex);
+    g_lostReason = reason;
+    g_lostDead = ListByStatus(Dead);
+    g_lostMissed = ListByStatus(Missed);
+    g_lostZones = g_run.zones.size();
+    g_lostScreenFrames = fullScreen ? kLostScreenFrames : 0;
+}
+
 void HandleNewTeam(uint32_t adv, const Team& team) {
     uint32_t levelId = 0;
     Memory::TryRead32(adv + kLevelId, levelId);
@@ -347,6 +375,7 @@ void HandleNewTeam(uint32_t adv, const Team& team) {
         g_run.lost = true;
         Save();
         Log("RUN PERDU : plus aucun personnage vivant pour ce niveau. Supprime state.txt pour recommencer.");
+        ShowLostScreen(true, "Plus aucun personnage vivant pour affronter ce niveau.");
         return;
     }
     if (!WriteTeam(adv, ours)) { Log("erreur : impossible d'ecrire l'equipe"); return; }
@@ -374,7 +403,8 @@ void OnFrame() noexcept {
             g_enabled = enabled;
         }
         if (!g_enabled) return;
-        if (!InAdventure()) { g_haveLast = false; return; }
+        g_inAdventure = InAdventure();
+        if (!g_inAdventure) { g_haveLast = false; return; }
         if (!g_run.loaded) Load();
         if (g_run.lost) return;
 
@@ -398,6 +428,60 @@ void OnFrame() noexcept {
         g_last = team;
     } catch (...) {
         // Never take the game down: a failure here only means no nuzlocke this frame.
+    }
+}
+
+void DrawOverlay() noexcept {
+    try {
+        if (!g_enabled || !g_run.lost) return;
+        std::lock_guard<std::mutex> lock(g_screenMutex);
+        const ImGuiViewport* viewport = ImGui::GetMainViewport();
+        const float scale = std::max(1.0f, viewport->Size.y / 720.0f);
+        constexpr ImGuiWindowFlags kFlags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs |
+            ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav;
+
+        if (g_lostScreenFrames > 0) {
+            --g_lostScreenFrames;
+            ImGui::SetNextWindowPos(viewport->Pos);
+            ImGui::SetNextWindowSize(viewport->Size);
+            ImGui::SetNextWindowBgAlpha(0.88f);
+            if (ImGui::Begin("NuzlockeRunPerdu", nullptr, kFlags)) {
+                auto centered = [&](const std::string& text, float fontScale, ImVec4 color) {
+                    ImGui::SetWindowFontScale(scale * fontScale);
+                    const float wrap = viewport->Size.x * 0.8f;
+                    const ImVec2 size = ImGui::CalcTextSize(text.c_str(), nullptr, false, wrap);
+                    ImGui::SetCursorPosX((viewport->Size.x - size.x) * 0.5f);
+                    ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + wrap);
+                    ImGui::TextColored(color, "%s", text.c_str());
+                    ImGui::PopTextWrapPos();
+                };
+                const ImVec4 red(0.95f, 0.25f, 0.25f, 1.0f), white(1, 1, 1, 1), grey(0.75f, 0.75f, 0.75f, 1.0f);
+                ImGui::SetCursorPosY(viewport->Size.y * 0.22f);
+                centered("RUN PERDU", 4.0f, red);
+                ImGui::Dummy(ImVec2(0, 12.0f * scale));
+                centered(g_lostReason, 1.6f, white);
+                ImGui::Dummy(ImVec2(0, 24.0f * scale));
+                centered("Cimetière : " + g_lostDead, 1.3f, white);
+                ImGui::Dummy(ImVec2(0, 6.0f * scale));
+                centered("Ratés : " + g_lostMissed, 1.3f, grey);
+                ImGui::Dummy(ImVec2(0, 6.0f * scale));
+                centered("Niveaux avec une recrue : " + std::to_string(g_lostZones), 1.3f, grey);
+                ImGui::Dummy(ImVec2(0, 36.0f * scale));
+                centered("Pour un nouveau run : supprime UserData\\Nuzlocke\\state.txt et relance le jeu.", 1.0f, grey);
+            }
+            ImGui::End();
+            return;
+        }
+        if (!g_inAdventure) return;
+        ImGui::SetNextWindowPos(ImVec2(viewport->Pos.x + viewport->Size.x * 0.5f, viewport->Pos.y + 12.0f * scale),
+                                ImGuiCond_Always, ImVec2(0.5f, 0.0f));
+        ImGui::SetNextWindowBgAlpha(0.7f);
+        if (ImGui::Begin("NuzlockeBandeau", nullptr, kFlags | ImGuiWindowFlags_AlwaysAutoResize)) {
+            ImGui::SetWindowFontScale(scale * 1.2f);
+            ImGui::TextColored(ImVec4(0.95f, 0.25f, 0.25f, 1.0f), "Nuzlocke : run perdu");
+        }
+        ImGui::End();
+    } catch (...) {
     }
 }
 
