@@ -9,6 +9,8 @@
 //   * A character that loses its life is dead for the rest of the run.
 //   * A dead or missed character's place stays empty: one life less for that level.
 //   * No living character for a level: the run is lost (the mod stops changing the game).
+//   * The opening: the run's first recruit is Kirby's stand-in. Until then Mario's stand-in only
+//     plays as a guest (the story's first fights); once Kirby is met, Mario is missed.
 //
 // How: no hook in the game's code. Once per frame (VI retrace) this reads the Subspace
 // Emissary team the game wrote into its adventure save data and rewrites it before the level
@@ -285,7 +287,7 @@ bool HandleLostLives(const Team& before, const Team& now) {
         if (now.stock[i] != before.stock[i + dropped]) return false;
     for (int i = 0; i < dropped; ++i) {
         const uint8_t story = StoryFighterOf(before.stock[i]);
-        if (story == 0xFF) continue;
+        if (story == 0xFF || g_run.status[story] != Recruited) continue;  // only recruits can die (not the opening's guest)
         g_run.status[story] = Dead;
         Log(std::string("MORT : ") + Name(g_run.map[story]) + " (a la place de " + Name(story) + ")");
     }
@@ -307,9 +309,24 @@ void HandleNewTeam(uint32_t adv, const Team& team) {
     if (story.empty()) return;  // a team with only special fighters (none in the pool): leave it
     Log("niveau " + Hex(levelId, 8) + " : l'histoire donne " + Describe(raw));
 
+    constexpr uint8_t kMario = 0x00, kKirby = 0x06;
+    const bool opening = std::none_of(kPool.begin(), kPool.end(), [](uint8_t k) { return g_run.status[k] == Recruited; });
+    if (opening && std::find(story.begin(), story.end(), kKirby) != story.end() && g_run.status[kKirby] == Unknown) {
+        // The opening's recruit is always Kirby; Mario, played as a guest until now, is missed.
+        g_run.status[kKirby] = Recruited;
+        g_run.zones.insert(zone);
+        Log(std::string("RECRUE : ") + Name(g_run.map[kKirby]) + " (a la place de Kirby, la recrue de l'ouverture)");
+        if (g_run.status[kMario] == Unknown) {
+            g_run.status[kMario] = Missed;
+            Log(std::string("rate : ") + Name(g_run.map[kMario]) + " (a la place de Mario, invite de l'ouverture)");
+        }
+    }
+    const bool marioGuest = opening && g_run.status[kMario] == Unknown;
+
     // One recruit per level among the fighters met for the first time.
     std::vector<uint8_t> fresh;
-    for (uint8_t k : story) if (g_run.status[k] == Unknown) fresh.push_back(k);
+    for (uint8_t k : story)
+        if (g_run.status[k] == Unknown && !(marioGuest && k == kMario)) fresh.push_back(k);
     if (!fresh.empty()) {
         const bool canRecruit = g_run.zones.insert(zone).second;
         size_t pick = fresh.size();
@@ -322,7 +339,10 @@ void HandleNewTeam(uint32_t adv, const Team& team) {
     }
 
     std::vector<uint8_t> ours;
-    for (uint8_t k : story) if (g_run.status[k] == Recruited) ours.push_back(g_run.map[k]);
+    for (uint8_t k : story)
+        if (g_run.status[k] == Recruited || (marioGuest && k == kMario)) ours.push_back(g_run.map[k]);
+    if (marioGuest && std::find(story.begin(), story.end(), kMario) != story.end())
+        Log(std::string("invite : ") + Name(g_run.map[kMario]) + " (a la place de Mario, en attendant Kirby)");
     if (ours.empty()) {
         g_run.lost = true;
         Save();
