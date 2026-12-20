@@ -171,12 +171,6 @@ constexpr const char* kCheat[] = {
     "896C0004 280B00FF",
     "41820008 99710000",
     "38000000 00000000",
-    // Level start (sora_scene fn_1_2EFF8): the game adds a generic life to the team. Not to a
-    // team of this mod (marked): reading 0x62 as the count of lives makes the game skip it.
-    "C26EA638 00000003",
-    "88A405FA 898402DD",
-    "280C00FE 40820008",
-    "38A00062 00000000",
     nullptr};
 constexpr uint32_t kCodeListSlot = 0x80001804u;  // the code handler's code list address
 constexpr uint32_t kTableMagic = 0x4E555A4Cu;     // "NUZL", after the hook's bl
@@ -422,6 +416,35 @@ void ShowLostScreen(bool fullScreen, const std::string& reason) {
     g_lostScreenFrames = fullScreen ? kLostScreenFrames : 0;
 }
 
+// Zelda and Peach meet Kirby together; the story then goes on with one of them, the one the game
+// chose. In a run, the one recruited (alive or dead) plays that part, whichever the game names.
+uint8_t PrincessOf(uint8_t k) {
+    constexpr uint8_t kPeach = 0x0D, kZelda = 0x0E;
+    if (k != kPeach && k != kZelda) return k;
+    const uint8_t other = k == kPeach ? kZelda : kPeach;
+    const auto s = g_run.status[k], o = g_run.status[other];
+    if (s == Missed && (o == Recruited || o == Dead)) return other;
+    return k;
+}
+
+// The lives as the game holds them: each entry's fighter and state (0 named, 1 generic), and the
+// team counter, for the log.
+std::string DescribeLives(uint32_t adv) {
+    uint8_t v = 0, total = 0, flags = 0;
+    Read8(adv + kStockCount, v);
+    Read8(adv + kStockCount2, total);
+    Read8(adv + 0x606, flags);
+    std::string out = "equipe de " + std::to_string(total) + ", flag " + Hex(flags, 2) + ", entrees :";
+    for (int i = 0; i < int8_t(v) && i < kMaxStocks; ++i) {
+        uint32_t state = 0;
+        uint8_t kind = 0xFF;
+        Memory::TryRead32(adv + kStocks + 8 * i, state);
+        Read8(adv + kStocks + 8 * i + 4, kind);
+        out += " " + std::string(kind == 0xFF ? "?" : Name(kind)) + "/" + std::to_string(int32_t(state));
+    }
+    return out;
+}
+
 void HandleNewTeam(uint32_t adv, const Team& team) {
     uint32_t levelId = 0;
     Memory::TryRead32(adv + kLevelId, levelId);
@@ -434,6 +457,13 @@ void HandleNewTeam(uint32_t adv, const Team& team) {
         if (c != 0xFF && std::find(story.begin(), story.end(), c) == story.end()) story.push_back(c);
     }
     if (story.empty()) return;  // a team with only special fighters (none in the pool): leave it
+    // The princess Kirby saves is one role: the one the story gives later is the recruit of the two.
+    {
+        std::vector<uint8_t> roles;
+        for (uint8_t k : story)
+            if (std::find(roles.begin(), roles.end(), PrincessOf(k)) == roles.end()) roles.push_back(PrincessOf(k));
+        story = roles;
+    }
 
     // Everyone in the list is playable (step 03: Kirby and the princess saved, as in the game).
     std::vector<uint8_t> playable = story, stockKinds(team.stock.begin(), team.stock.begin() + team.stockCount);
@@ -538,7 +568,7 @@ void UpdateTable() {
         uint32_t adv = 0, level = 0;
         const bool recruitTaken = AdvData(adv) && Memory::TryRead32(adv + kLevelId, level) && g_run.zones.count(level >> 16) != 0;
         for (uint8_t k = 0; k < 0x40; ++k) {
-            const uint8_t c = Canonical(k);
+            const uint8_t c = PrincessOf(Canonical(k));
             if (c == 0xFF) continue;
             const bool gone = g_run.status[c] == Missed || g_run.status[c] == Dead || (g_run.status[c] == Unknown && recruitTaken);
             table[k] = gone ? standIn : g_run.map[c];
@@ -615,7 +645,7 @@ void OnFrame() noexcept {
             Team t;
             if (AdvData(a) && ReadTeam(a, t)) {
                 std::vector<uint8_t> st(t.stock.begin(), t.stock.begin() + t.stockCount);
-                Log("vies apres le debut du combat : " + std::to_string(t.stockCount + 1) + " (" + Describe(st) + " en reserve)");
+                Log("vies apres le debut du combat : " + std::to_string(t.stockCount + 1) + " (" + Describe(st) + " en reserve) [" + DescribeLives(a) + "]");
             }
         }
 
@@ -667,7 +697,7 @@ void OnFrame() noexcept {
             std::vector<uint8_t> stocks(team.stock.begin(), team.stock.begin() + team.stockCount);
             if (sel == g_ours) {
                 // The game rebuilt the lives when the fight started (one life per fighter with the hook).
-                Log("vies en jeu : " + std::to_string(team.stockCount + 1) + " (" + Describe(stocks) + " en reserve)");
+                Log("vies en jeu : " + std::to_string(team.stockCount + 1) + " (" + Describe(stocks) + " en reserve) [" + DescribeLives(adv) + "]");
             } else {
                 Log("changement d'equipe non interprete, laisse tel quel : " + Describe(sel) +
                     " (reserve : " + Describe(stocks) + ")");
