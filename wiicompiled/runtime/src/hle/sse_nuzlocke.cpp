@@ -492,18 +492,22 @@ void HandleNewTeam(uint32_t adv, const Team& team) {
     }
     const bool marioGuest = opening && g_run.status[kMario] == Unknown;
 
-    // One recruit per level among the fighters met for the first time.
+    // One recruit per level among the fighters not in the team: the ones met for the first time and
+    // the ones missed before (met again, they can be recruited this time).
     std::vector<uint8_t> fresh;
     for (uint8_t k : story)
-        if (g_run.status[k] == Unknown && !(marioGuest && k == kMario)) fresh.push_back(k);
+        if ((g_run.status[k] == Unknown || g_run.status[k] == Missed) && !(marioGuest && k == kMario)) fresh.push_back(k);
     if (!fresh.empty()) {
         const bool canRecruit = g_run.zones.insert(zone).second;
         size_t pick = fresh.size();
         if (canRecruit) pick = std::uniform_int_distribution<size_t>(0, fresh.size() - 1)(g_run.rng);
         for (size_t i = 0; i < fresh.size(); ++i) {
             const uint8_t k = fresh[i];
+            const bool again = g_run.status[k] == Missed;
+            if (i != pick && again) continue;  // still missed: nothing new to say
             g_run.status[k] = (i == pick) ? Recruited : Missed;
-            Log(std::string(i == pick ? "RECRUE : " : "rate : ") + Name(g_run.map[k]) + " (a la place de " + Name(k) + ")");
+            Log(std::string(i == pick ? "RECRUE : " : "rate : ") + Name(g_run.map[k]) + " (a la place de " + Name(k) +
+                (again ? ", rencontre a nouveau" : "") + ")");
         }
     }
 
@@ -570,7 +574,8 @@ void UpdateTable() {
         for (uint8_t k = 0; k < 0x40; ++k) {
             const uint8_t c = PrincessOf(Canonical(k));
             if (c == 0xFF) continue;
-            const bool gone = g_run.status[c] == Missed || g_run.status[c] == Dead || (g_run.status[c] == Unknown && recruitTaken);
+            // A missed fighter met again can still be this level's recruit, like a new one.
+            const bool gone = g_run.status[c] == Dead || ((g_run.status[c] == Unknown || g_run.status[c] == Missed) && recruitTaken);
             table[k] = gone ? standIn : g_run.map[c];
         }
     }
