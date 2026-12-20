@@ -600,34 +600,49 @@ std::string StandInText(uint8_t storyKind) {
 // The task is found from that last pointer, near the selection data in memory.
 constexpr uint32_t kVisCursor = 0x190, kVisList = 0x26C, kVisCount = 0x334, kVisParam = 0x348;
 
+// sora_adv_menu_visual's code and data, at its home in this port: the task's vtable is in there.
+constexpr uint32_t kVisModuleFrom = 0x940F64E0u, kVisModuleTo = 0x940FB2A0u;
+
 bool PlausibleVisualTask(uint32_t task) {
-    uint32_t idx = 0, count = 0;
-    uint8_t kind = 0xFF;
+    uint32_t idx = 0, count = 0, vtable = 0;
     if (!Memory::TryRead32(task + kVisCursor, idx) || !Memory::TryRead32(task + kVisCount, count)) return false;
     if (count < 1 || count > 16 || idx >= count) return false;
-    return Read8(task + kVisList + idx * 0x14, kind) && kind < 0x40;
+    // A task of that module: its vtable, among its first words, points into the module.
+    bool ownVtable = false;
+    for (uint32_t off = 0; off < 0x40 && !ownVtable; off += 4)
+        ownVtable = Memory::TryRead32(task + off, vtable) && vtable >= kVisModuleFrom && vtable < kVisModuleTo;
+    if (!ownVtable) return false;
+    for (uint32_t i = 0; i < count; ++i) {
+        uint8_t kind = 0xFF;
+        if (!Read8(task + kVisList + i * 0x14, kind) || kind >= 0x40) return false;
+    }
+    return true;
 }
 
-// The fighter under player 1's cursor on that screen, or 0xFF.
 std::vector<uint8_t> VisualChoices() {
     static uint32_t param = 0, task = 0;
-    static int retry = 0;
     static bool reported = false;
     uint32_t mgr = 0, seq = 0, obj = 0;
     if (g_scene != "scAdvVisual") { param = task = 0; return {}; }
     if (!Memory::TryRead32(kSequenceRoot, mgr) || !PlausiblePointer(mgr)) return {};
     if (!Memory::TryRead32(mgr + 0x10, seq) || !PlausiblePointer(seq)) return {};
     if (!Memory::TryRead32(seq + 0x24, obj) || !PlausiblePointer(obj)) { param = task = 0; return {}; }
-    if (obj != param) { param = obj; task = 0; retry = 0; reported = false; }
-    if (!task && --retry <= 0) {
-        // Look for the task (its +0x348 points to the selection data) around the data, once a
-        // second until the screen has made it.
-        retry = 60;
-        const uint32_t from = obj > 0x00400000u ? obj - 0x00400000u : 0, to = obj + 0x00400000u;
-        for (uint32_t a = (from & ~3u) + kVisParam; a < to; a += 4) {
+    static uint32_t scan = 0;
+    if (obj != param) { param = obj; task = 0; reported = false; scan = 0x80000000u; }
+    if (!task) {
+        // Look for the task (its +0x348 points to the selection data) through MEM1 and MEM2, a
+        // megabyte a frame, until the screen has made it.
+        const uint32_t end = std::min<uint32_t>(scan + 0x00100000u, scan < 0x90000000u ? 0x81800000u : 0x94000000u);
+        for (uint32_t a = scan; a < end && !task; a += 4) {
             uint32_t w = 0;
-            if (!Memory::TryRead32(a, w)) continue;
-            if (w == obj && PlausibleVisualTask(a - kVisParam)) { task = a - kVisParam; break; }
+            if (!Memory::TryRead32(a, w)) break;
+            if (w == obj && a >= kVisParam && PlausibleVisualTask(a - kVisParam)) task = a - kVisParam;
+        }
+        scan = end;
+        if (scan >= 0x81800000u && scan < 0x90000000u) scan = 0x90000000u;
+        if (scan >= 0x94000000u) {
+            scan = 0x80000000u;
+            if (!reported) { reported = true; Log("choix de l'aventure : ecran pas encore trouve"); }
         }
         if (task) {
             // What the screen holds, for the log: the count and the first entries of the list.
@@ -643,7 +658,6 @@ std::vector<uint8_t> VisualChoices() {
             Log("choix de l'aventure : ecran trouve (" + Hex(task, 8) + "), " + std::to_string(count) + " choix, curseur " +
                 std::to_string(cursor) + ", liste" + entries);
         }
-        else if (!reported) { reported = true; Log("choix de l'aventure : ecran pas encore trouve"); }
     }
     if (!task || !PlausibleVisualTask(task)) return {};
     // The cursor itself is not kept as a number (the game works it out from the pointer), so every
