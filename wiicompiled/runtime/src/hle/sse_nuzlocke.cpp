@@ -609,17 +609,16 @@ bool PlausibleVisualTask(uint32_t task) {
 }
 
 // The fighter under player 1's cursor on that screen, or 0xFF.
-uint8_t VisualHover() {
+std::vector<uint8_t> VisualChoices() {
     static uint32_t param = 0, task = 0;
-    static int lastIdx = -1;
-    uint32_t mgr = 0, seq = 0, obj = 0;
-    if (g_scene != "scAdvVisual") { param = task = 0; return 0xFF; }
-    if (!Memory::TryRead32(kSequenceRoot, mgr) || !PlausiblePointer(mgr)) return 0xFF;
-    if (!Memory::TryRead32(mgr + 0x10, seq) || !PlausiblePointer(seq)) return 0xFF;
-    if (!Memory::TryRead32(seq + 0x24, obj) || !PlausiblePointer(obj)) { param = task = 0; return 0xFF; }
     static int retry = 0;
     static bool reported = false;
-    if (obj != param) { param = obj; task = 0; retry = 0; lastIdx = -1; reported = false; }
+    uint32_t mgr = 0, seq = 0, obj = 0;
+    if (g_scene != "scAdvVisual") { param = task = 0; return {}; }
+    if (!Memory::TryRead32(kSequenceRoot, mgr) || !PlausiblePointer(mgr)) return {};
+    if (!Memory::TryRead32(mgr + 0x10, seq) || !PlausiblePointer(seq)) return {};
+    if (!Memory::TryRead32(seq + 0x24, obj) || !PlausiblePointer(obj)) { param = task = 0; return {}; }
+    if (obj != param) { param = obj; task = 0; retry = 0; reported = false; }
     if (!task && --retry <= 0) {
         // Look for the task (its +0x348 points to the selection data) around the data, once a
         // second until the screen has made it.
@@ -633,34 +632,17 @@ uint8_t VisualHover() {
         if (task) Log("choix de l'aventure : ecran trouve (" + Hex(task, 8) + ")");
         else if (!reported) { reported = true; Log("choix de l'aventure : ecran pas encore trouve"); }
     }
-    if (!task || !PlausibleVisualTask(task)) return 0xFF;
-    {
-        // Diagnostic: the words of the task that change while the cursor moves (the cursor among them),
-        // small numbers only (indexes, not timers or pointers).
-        static std::vector<uint32_t> before;
-        static uint32_t beforeTask = 0;
-        static int lines = 0;
-        std::vector<uint32_t> now(0x400 / 4);
-        for (uint32_t i = 0; i < now.size(); ++i) Memory::TryRead32(task + i * 4, now[i]);
-        if (beforeTask == task && lines < 200) {
-            std::string diff;
-            int n = 0;
-            for (uint32_t i = 0; i < now.size(); ++i)
-                if (now[i] != before[i] && now[i] < 0x100 && before[i] < 0x100 && n < 12) { diff += " +" + Hex(i * 4, 3) + "=" + Hex(now[i], 8); ++n; }
-            if (n > 0 && n < 12) { Log("choix de l'aventure : change" + diff); ++lines; }
-        }
-        before = now;
-        beforeTask = task;
+    if (!task || !PlausibleVisualTask(task)) return {};
+    // The cursor itself is not kept as a number (the game works it out from the pointer), so every
+    // choice of the screen is listed.
+    uint32_t count = 0;
+    Memory::TryRead32(task + kVisCount, count);
+    std::vector<uint8_t> kinds;
+    for (uint32_t i = 0; i < count && i < 16; ++i) {
+        uint8_t kind = 0xFF;
+        if (Read8(task + kVisList + i * 0x14, kind) && kind < 0x40) kinds.push_back(kind);
     }
-    uint32_t idx = 0;
-    uint8_t kind = 0xFF;
-    Memory::TryRead32(task + kVisCursor, idx);
-    Read8(task + kVisList + idx * 0x14, kind);
-    if (int(idx) != lastIdx) {
-        lastIdx = int(idx);
-        Log("choix de l'aventure : curseur sur " + std::to_string(idx) + " (" + (kind < 0x2C ? Name(kind) : "?") + ")");
-    }
-    return kind;
+    return kinds;
 }
 
 // The fighter under the cursor on the character select, from the hook's mailbox.
@@ -838,10 +820,17 @@ void OnFrame() noexcept {
         Team team;
         UpdateHover(false);
         {
-            const uint8_t kind = (g_run.loaded && !g_run.lost && g_choice == Nuzlocke) ? VisualHover() : 0xFF;
-            if (kind != g_visualShown) {
-                g_visualShown = kind;
-                const std::string text = kind == 0xFF ? std::string() : StandInText(kind);
+            const std::vector<uint8_t> kinds =
+                (g_run.loaded && !g_run.lost && g_choice == Nuzlocke) ? VisualChoices() : std::vector<uint8_t>{};
+            static std::vector<uint8_t> shown;
+            if (kinds != shown || g_visualShown != (kinds.empty() ? 0xFF : kinds.front())) {  // the band was cleared
+                shown = kinds;
+                g_visualShown = kinds.empty() ? 0xFF : kinds.front();
+                std::string text;
+                for (uint8_t k : kinds) {
+                    const std::string line = StandInText(k);
+                    if (!line.empty()) text += (text.empty() ? "" : "\n") + line;
+                }
                 std::lock_guard<std::mutex> lock(g_screenMutex);
                 g_hoverText = text;
             }
