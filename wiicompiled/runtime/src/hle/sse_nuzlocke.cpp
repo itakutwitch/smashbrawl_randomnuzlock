@@ -599,12 +599,27 @@ void OnFrame() noexcept {
             return;
         }
 
+        // Two seconds into a fight: the lives as the fight really has them (after the stage's rebuild).
+        static int fightCheck = 0;
+        if (fightCheck > 0 && --fightCheck == 0) {
+            uint32_t a = 0;
+            Team t;
+            if (AdvData(a) && ReadTeam(a, t)) {
+                std::vector<uint8_t> st(t.stock.begin(), t.stock.begin() + t.stockCount);
+                Log("vies apres le debut du combat : " + std::to_string(t.stockCount + 1) + " (" + Describe(st) + " en reserve)");
+            }
+        }
+
         // The game over screen: the fighter that was in play has lost the last life.
         static std::string scene;
         const std::string now = CurrentName(0x04);
         if (now != scene) {
             scene = now;
-            Log("scene : " + scene);
+            uint32_t site = 0;
+            Memory::TryRead32(kLivesSite, site);
+            Log("scene : " + scene + " (vies generiques : " +
+                (site == kLivesPatched ? "coupees" : site == kLivesOriginal ? "actives" : "module absent") + ")");
+            if (scene == "scMelee") fightCheck = 120;
             if (scene == "scAdvGameover" && g_active != 0xFF && !g_run.lost) {
                 MarkDead(g_active, "game over");
                 g_active = 0xFF;
