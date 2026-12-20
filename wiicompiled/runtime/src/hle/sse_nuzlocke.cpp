@@ -31,8 +31,8 @@
 // mark in the list's last slot (never used: no team has 39 fighters) to recognise its own team.
 // The fighter in play is not in the stock entries: they hold the ones still to come, so a team
 // of n fighters is written with n-1 entries (one life per fighter). When a life is lost the game
-// drops the first entry and that fighter comes in: the one that was in play is dead. A game over
-// (no entry left, then the same level's team written again) is the last fighter's death.
+// drops the first entry and that fighter comes in: the one that was in play is dead. The game
+// over scene (scAdvGameover) is the last fighter's death.
 //
 // State: UserData\Nuzlocke\state.txt (a new game, or deleting it, starts a new run). Log: UserData\Nuzlocke\log.txt.
 
@@ -66,7 +66,7 @@ namespace SseNuzlocke {
 namespace {
 
 constexpr uint32_t kGameGlobal = 0x805A00E0u;   // GameGlobal* g_GameGlobal
-constexpr uint32_t kSequenceRoot = 0x805B50ACu; // *(*(*root + 0x10)) = the current sequence's name (as Project+ reads it)
+constexpr uint32_t kSequenceRoot = 0x805B50ACu; // gfSceneManager* (as Project+ reads it)
 
 constexpr uint32_t kSelCount = 0x2B4, kSelIndex = 0x2B5, kSelIds = 0x2B9;
 constexpr uint32_t kStocks = 0x2E0, kStockCount = 0x5FA, kStockCount2 = 0x5FB, kLevelId = 0x620;
@@ -244,22 +244,33 @@ bool PlausiblePointer(uint32_t p) {
     return (p >= 0x80000000u && p < 0x81800000u) || (p >= 0x90000000u && p < 0x94000000u);
 }
 
+// A name the game keeps as a C string (up to 31 characters), "" if it cannot be read.
+std::string ReadName(uint32_t p) {
+    std::string name;
+    for (int i = 0; i < 31; ++i) {
+        uint8_t c = 0;
+        if (!Read8(p + i, c) || !c) break;
+        name += char(c);
+    }
+    return name;
+}
+
+// gfSceneManager (as Project+ finds it): +0x04 the current scene, +0x10 the current sequence; each
+// starts with a pointer to its name.
+std::string CurrentName(uint32_t offset) {
+    uint32_t p = 0;
+    if (!Memory::TryRead32(kSequenceRoot, p) || !PlausiblePointer(p)) return {};
+    if (!Memory::TryRead32(p + offset, p) || !PlausiblePointer(p)) return {};
+    if (!Memory::TryRead32(p, p) || !PlausiblePointer(p)) return {};
+    return ReadName(p);
+}
+
 // True while the Subspace Emissary's sequence (sqAdventure) runs.
 bool InAdventure() {
-    uint32_t p = 0;
-    if (!Memory::TryRead32(kSequenceRoot, p) || !PlausiblePointer(p)) return false;
-    if (!Memory::TryRead32(p + 0x10, p) || !PlausiblePointer(p)) return false;
-    if (!Memory::TryRead32(p, p) || !PlausiblePointer(p)) return false;  // p: the name's characters
-    char name[12] = {};
-    for (int i = 0; i < 11; ++i) {
-        uint8_t c = 0;
-        if (!Read8(p + i, c)) return false;
-        name[i] = char(c);
-        if (!c) break;
-    }
     static std::string previous;
-    if (previous != name) { previous = name; Log(std::string("sequence : ") + name); }
-    return std::string(name).rfind("sqAdventure", 0) == 0;
+    const std::string name = CurrentName(0x10);
+    if (previous != name) { previous = name; Log("sequence : " + name); }
+    return name.rfind("sqAdventure", 0) == 0;
 }
 
 // The story's first step again (level 0x01AA....) after the run went further, or after it was
@@ -445,6 +456,18 @@ void OnFrame() noexcept {
         if (!g_inAdventure) { g_haveLast = false; return; }
         if (!g_run.loaded) Load();
 
+        // The game over screen: the fighter that was in play has lost the last life.
+        static std::string scene;
+        const std::string now = CurrentName(0x04);
+        if (now != scene) {
+            scene = now;
+            Log("scene : " + scene);
+            if (scene == "scAdvGameover" && g_active != 0xFF && !g_run.lost) {
+                MarkDead(g_active, "game over");
+                g_active = 0xFF;
+            }
+        }
+
         uint32_t adv = 0;
         Team team;
         if (!AdvData(adv) || !ReadTeam(adv, team)) return;
@@ -458,10 +481,6 @@ void OnFrame() noexcept {
 
         if (!team.marked) {
             // The game wrote a team (or this is a team it wrote before this mod was running).
-            // The same level again after the last life was gone: a game over, the last fighter died.
-            if (g_haveLast && g_last.marked && g_last.stockCount == 0 && g_active != 0xFF &&
-                team.level == g_last.level && !g_run.lost)
-                MarkDead(g_active, "game over");
             g_active = 0xFF;
             if (team.selCount > 0) {
                 HandleNewTeam(adv, team);
