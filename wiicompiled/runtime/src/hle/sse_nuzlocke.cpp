@@ -147,7 +147,7 @@ struct Team {
 };
 
 constexpr const char* kCheat[] = {
-    "*Nuzlocke de l'Univers subspatial : remplace les personnages que l'histoire impose.",
+    "*Nuzlocke de l'Univers subspatial : remplace les personnages que l'histoire impose, une vie par personnage.",
     "C26EB2EC 00000014",
     "816F0014 2C0B0000",
     "41810024 7FCB0775",
@@ -169,6 +169,17 @@ constexpr const char* kCheat[] = {
     "896C0004 280B00FF",
     "41820008 99710000",
     "38000000 00000000",
+    // Lives: sora_adv_stage (fn_40_1048C, at its home 0x9411A3A0) rebuilds the stock entries when
+    // a fight starts and adds a generic life for each one it counted; for a team of this mod
+    // (mark in +0x2DD) it counts none, so every fighter has one life.
+    "4A000000 94000000",
+    "D212A944 00000005",
+    "381B0001 3D80805A",
+    "818C00E0 818C0030",
+    "898C02DD 280C00FE",
+    "40820008 7F60DB78",
+    "60000000 00000000",
+    "E0000000 80008000",
     nullptr};
 constexpr uint32_t kCodeListSlot = 0x80001804u;  // the code handler's code list address
 constexpr uint32_t kTableMagic = 0x4E555A4Cu;     // "NUZL", after the hook's bl
@@ -355,17 +366,6 @@ bool ReadTeam(uint32_t adv, Team& team) {
 
 // Every fighter in the list of selected fighters (the order they come in), the ones after the
 // first in the stock entries: one life each.
-// The stock entries alone: the fighters still to come.
-bool WriteStocks(uint32_t adv, const std::vector<uint8_t>& upcoming, int fighters) {
-    const int n = int(upcoming.size());
-    bool ok = true;
-    for (int i = 0; i < kMaxStocks; ++i) {
-        ok = ok && Memory::TryWrite32(adv + kStocks + 8 * i, i < n ? 0u : 0xFFFFFFFFu);
-        ok = ok && Write8(adv + kStocks + 8 * i + 4, i < n ? upcoming[i] : 0xFF);
-    }
-    return ok && Write8(adv + kStockCount, uint8_t(n)) && Write8(adv + kStockCount2, uint8_t(fighters));
-}
-
 bool WriteTeam(uint32_t adv, const std::vector<uint8_t>& kinds) {
     const int n = int(kinds.size()), reserve = n - 1;
     bool ok = Write8(adv + kSelCount, uint8_t(n)) && Write8(adv + kSelIndex, 0);
@@ -625,15 +625,9 @@ void OnFrame() noexcept {
         } else if (g_haveLast && !HandleLostLives(g_last, team)) {
             std::vector<uint8_t> sel(team.sel.begin(), team.sel.begin() + team.selCount);
             std::vector<uint8_t> stocks(team.stock.begin(), team.stock.begin() + team.stockCount);
-            if (sel == g_ours && team.stockCount != g_reserve && g_reserve >= 0 && g_reserve < int(g_ours.size())) {
-                // The game sets the level's number of lives itself when the level starts: back to one
-                // life per fighter, the fighters still to come in their order.
-                std::vector<uint8_t> upcoming(g_ours.end() - g_reserve, g_ours.end());
-                if (WriteStocks(adv, upcoming, int(g_ours.size()))) {
-                    Log("vies : " + std::to_string(g_reserve + 1) + " (le jeu en mettait " +
-                        std::to_string(team.stockCount + 1) + " : " + Describe(stocks) + ")");
-                    ReadTeam(adv, team);
-                }
+            if (sel == g_ours) {
+                // The game rebuilt the lives when the fight started (one life per fighter with the hook).
+                Log("vies en jeu : " + std::to_string(team.stockCount + 1) + " (" + Describe(stocks) + " en reserve)");
             } else {
                 Log("changement d'equipe non interprete, laisse tel quel : " + Describe(sel) +
                     " (reserve : " + Describe(stocks) + ")");
