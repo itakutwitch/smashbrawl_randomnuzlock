@@ -9,8 +9,8 @@
 //   * A character that loses its life is dead for the rest of the run.
 //   * A dead or missed character's place stays empty: one life less for that level.
 //   * No living character for a level: the run is lost (the mod stops changing the game).
-//   * Every new Subspace Emissary game is a new run with a new draw (a team written while the
-//     save has no level cleared, after the current run has begun).
+//   * Every new Subspace Emissary game is a new run with a new draw: a team written for the
+//     story's first step (level id 0x01......) once the run has gone past it, or is lost.
 //   * The opening: the run's first recruit is Kirby's stand-in. Until then Mario's stand-in only
 //     plays as a guest (the story's first fights); once Kirby is met, Mario is missed.
 //
@@ -24,7 +24,6 @@
 //   +0x2E0         99 stock entries of 8 bytes: s32 state (0 used, -1 free), u8 kind
 //   +0x5FA s8      number of stock entries in use (the lives left)
 //   +0x5FB s8      same count, kept by setSelChar
-//   +0x004         34 level records of 0x14 bytes, u32 state first (0: never cleared)
 //   +0x620 u32     current level id: 0xLLAA0100, LL the step of the story, AA the area; LLAA is a
 //                  level of the map (0300 then 0301 for the next one): the "zone"
 // A level's team is a fresh write of these lists (from the selection screen or the story).
@@ -35,7 +34,7 @@
 // drops the first entry and that fighter comes in: the one that was in play is dead. A game over
 // (no entry left, then the same level's team written again) is the last fighter's death.
 //
-// State: UserData\Nuzlocke\state.txt (delete it to start a new run). Log: UserData\Nuzlocke\log.txt.
+// State: UserData\Nuzlocke\state.txt (a new game, or deleting it, starts a new run). Log: UserData\Nuzlocke\log.txt.
 
 #include "sse_nuzlocke.h"
 
@@ -263,17 +262,12 @@ bool InAdventure() {
     return std::string(name).rfind("sqAdventure", 0) == 0;
 }
 
-// A save with no level cleared: a new game (or its first level played again).
-bool NoLevelCleared(uint32_t adv) {
-    for (int i = 0; i < 34; ++i) {
-        uint32_t state = 0;
-        if (!Memory::TryRead32(adv + 0x04 + 0x14 * i, state) || state != 0) return false;
-    }
-    return true;
-}
-
-bool RunStarted() {
-    return std::any_of(kPool.begin(), kPool.end(), [](uint8_t k) { return g_run.status[k] != Unknown; });
+// The story's first step again (level 0x01AA....) after the run went further, or after it was
+// lost: a new game.
+bool NewGame(const Team& team) {
+    if ((team.level >> 24) != 0x01) return false;
+    if (g_run.lost) return true;
+    return std::any_of(g_run.zones.begin(), g_run.zones.end(), [](uint32_t zone) { return (zone >> 8) != 0x01; });
 }
 
 bool AdvData(uint32_t& adv) {
@@ -415,7 +409,7 @@ void HandleNewTeam(uint32_t adv, const Team& team) {
     if (ours.empty()) {
         g_run.lost = true;
         Save();
-        Log("RUN PERDU : plus aucun personnage vivant pour ce niveau. Supprime state.txt pour recommencer.");
+        Log("RUN PERDU : plus aucun personnage vivant pour ce niveau. Nouvelle partie = nouveau run.");
         ShowLostScreen(true, "Plus aucun personnage vivant pour affronter ce niveau.");
         return;
     }
@@ -456,7 +450,7 @@ void OnFrame() noexcept {
         if (!AdvData(adv) || !ReadTeam(adv, team)) return;
         if (g_haveLast && team == g_last) return;
 
-        if (!team.marked && team.selCount > 0 && NoLevelCleared(adv) && RunStarted()) {
+        if (!team.marked && team.selCount > 0 && NewGame(team)) {
             Log("nouvelle partie de l'Univers subspatial : nouveau tirage");
             NewRun();
         }
@@ -533,7 +527,7 @@ void DrawOverlay() noexcept {
                 ImGui::Dummy(ImVec2(0, 6.0f * scale));
                 centered("Niveaux avec une recrue : " + std::to_string(g_lostZones), 1.3f, grey);
                 ImGui::Dummy(ImVec2(0, 36.0f * scale));
-                centered("Pour un nouveau run : supprime UserData\\Nuzlocke\\state.txt et relance le jeu.", 1.0f, grey);
+                centered("Pour un nouveau run : commence une nouvelle partie de l'Univers subspatial.", 1.0f, grey);
             }
             ImGui::End();
             return;
