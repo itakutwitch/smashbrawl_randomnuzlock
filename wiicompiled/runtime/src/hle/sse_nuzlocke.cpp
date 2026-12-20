@@ -56,7 +56,7 @@ namespace SseNuzlocke {
 namespace {
 
 constexpr uint32_t kGameGlobal = 0x805A00E0u;   // GameGlobal* g_GameGlobal
-constexpr uint32_t kSequenceRoot = 0x805B50ACu; // ->0x10 ->0 = current sequence name (as Project+ reads it)
+constexpr uint32_t kSequenceRoot = 0x805B50ACu; // *(*(*root + 0x10)) = the current sequence's name (as Project+ reads it)
 
 constexpr uint32_t kSelCount = 0x2B4, kSelIndex = 0x2B5, kSelIds = 0x2B9;
 constexpr uint32_t kStocks = 0x2E0, kStockCount = 0x5FA, kStockCount2 = 0x5FB, kLevelId = 0x620;
@@ -225,8 +225,7 @@ bool InAdventure() {
     uint32_t p = 0;
     if (!Memory::TryRead32(kSequenceRoot, p) || !PlausiblePointer(p)) return false;
     if (!Memory::TryRead32(p + 0x10, p) || !PlausiblePointer(p)) return false;
-    if (!Memory::TryRead32(p, p) || !PlausiblePointer(p)) return false;
-    if (!Memory::TryRead32(p, p) || !PlausiblePointer(p)) return false;
+    if (!Memory::TryRead32(p, p) || !PlausiblePointer(p)) return false;  // p: the name's characters
     char name[12] = {};
     for (int i = 0; i < 11; ++i) {
         uint8_t c = 0;
@@ -234,6 +233,8 @@ bool InAdventure() {
         name[i] = char(c);
         if (!c) break;
     }
+    static std::string previous;
+    if (previous != name) { previous = name; Log(std::string("sequence : ") + name); }
     return std::string(name).rfind("sqAdventure", 0) == 0;
 }
 
