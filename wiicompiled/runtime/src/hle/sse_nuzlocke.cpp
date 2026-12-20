@@ -634,6 +634,24 @@ uint8_t VisualHover() {
         else if (!reported) { reported = true; Log("choix de l'aventure : ecran pas encore trouve"); }
     }
     if (!task || !PlausibleVisualTask(task)) return 0xFF;
+    {
+        // Diagnostic: the words of the task that change while the cursor moves (the cursor among them),
+        // small numbers only (indexes, not timers or pointers).
+        static std::vector<uint32_t> before;
+        static uint32_t beforeTask = 0;
+        static int lines = 0;
+        std::vector<uint32_t> now(0x400 / 4);
+        for (uint32_t i = 0; i < now.size(); ++i) Memory::TryRead32(task + i * 4, now[i]);
+        if (beforeTask == task && lines < 200) {
+            std::string diff;
+            int n = 0;
+            for (uint32_t i = 0; i < now.size(); ++i)
+                if (now[i] != before[i] && now[i] < 0x100 && before[i] < 0x100 && n < 12) { diff += " +" + Hex(i * 4, 3) + "=" + Hex(now[i], 8); ++n; }
+            if (n > 0 && n < 12) { Log("choix de l'aventure : change" + diff); ++lines; }
+        }
+        before = now;
+        beforeTask = task;
+    }
     uint32_t idx = 0;
     uint8_t kind = 0xFF;
     Memory::TryRead32(task + kVisCursor, idx);
