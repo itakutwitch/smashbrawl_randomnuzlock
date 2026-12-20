@@ -25,7 +25,8 @@
 //   +0x5FA s8      number of stock entries in use (the lives left)
 //   +0x5FB s8      same count, kept by setSelChar
 //   +0x004         34 level records of 0x14 bytes, u32 state first (0: never cleared)
-//   +0x620 u32     current level id (its top byte is the level on the map: the "zone")
+//   +0x620 u32     current level id: 0xLLAA0100, LL the step of the story, AA the area; LLAA is a
+//                  level of the map (0300 then 0301 for the next one): the "zone"
 // A level's team is a fresh write of these lists (from the selection screen or the story).
 // The game clears the whole list of selected fighters when it writes one, so this mod leaves a
 // mark in the list's last slot (never used: no team has 39 fighters) to recognise its own team.
@@ -134,6 +135,8 @@ Run g_run;
 bool g_haveLast = false;
 Team g_last;          // the team as it was after this mod last looked at (or wrote) it
 uint8_t g_active = 0xFF;  // the fighter of ours in play (0xFF: none known)
+std::vector<uint8_t> g_ours;  // the team this mod last wrote
+int g_reserve = 0;            // lives it should have left after the one in play
 uint32_t g_frame = 0;
 bool g_enabled = false;
 bool g_inAdventure = false;
@@ -294,6 +297,17 @@ bool ReadTeam(uint32_t adv, Team& team) {
 
 // Every fighter in the list of selected fighters (the order they come in), the ones after the
 // first in the stock entries: one life each.
+// The stock entries alone: the fighters still to come.
+bool WriteStocks(uint32_t adv, const std::vector<uint8_t>& upcoming) {
+    const int n = int(upcoming.size());
+    bool ok = true;
+    for (int i = 0; i < kMaxStocks; ++i) {
+        ok = ok && Memory::TryWrite32(adv + kStocks + 8 * i, i < n ? 0u : 0xFFFFFFFFu);
+        ok = ok && Write8(adv + kStocks + 8 * i + 4, i < n ? upcoming[i] : 0xFF);
+    }
+    return ok && Write8(adv + kStockCount, uint8_t(n)) && Write8(adv + kStockCount2, uint8_t(n));
+}
+
 bool WriteTeam(uint32_t adv, const std::vector<uint8_t>& kinds) {
     const int n = int(kinds.size()), reserve = n - 1;
     bool ok = Write8(adv + kSelCount, uint8_t(n)) && Write8(adv + kSelIndex, 0);
@@ -331,6 +345,7 @@ bool HandleLostLives(const Team& before, const Team& now) {
         if (now.stock[i] != before.stock[i + 1]) return false;
     if (g_active != 0xFF) MarkDead(g_active, "vie perdue");
     g_active = before.stock[0];
+    if (g_reserve > 0) --g_reserve;
     return true;
 }
 
@@ -352,7 +367,7 @@ void ShowLostScreen(bool fullScreen, const std::string& reason) {
 void HandleNewTeam(uint32_t adv, const Team& team) {
     uint32_t levelId = 0;
     Memory::TryRead32(adv + kLevelId, levelId);
-    const uint32_t zone = levelId >> 24;
+    const uint32_t zone = levelId >> 16;
 
     std::vector<uint8_t> story, raw;
     for (int i = 0; i < team.selCount; ++i) {
@@ -406,6 +421,8 @@ void HandleNewTeam(uint32_t adv, const Team& team) {
     }
     if (!WriteTeam(adv, ours)) { Log("erreur : impossible d'ecrire l'equipe"); return; }
     g_active = ours.front();
+    g_ours = ours;
+    g_reserve = int(ours.size()) - 1;
 
     // The first fighter may already sit in the match setup (gmGlobalModeMelee player 1).
     uint32_t global = 0, melee = 0;
@@ -458,8 +475,20 @@ void OnFrame() noexcept {
             }
         } else if (g_haveLast && !HandleLostLives(g_last, team)) {
             std::vector<uint8_t> sel(team.sel.begin(), team.sel.begin() + team.selCount);
-            Log("changement d'equipe non interprete, laisse tel quel : " + Describe(sel) +
-                " (vies : " + std::to_string(team.stockCount) + ")");
+            std::vector<uint8_t> stocks(team.stock.begin(), team.stock.begin() + team.stockCount);
+            if (sel == g_ours && team.stockCount != g_reserve && g_reserve >= 0 && g_reserve < int(g_ours.size())) {
+                // The game sets the level's number of lives itself when the level starts: back to one
+                // life per fighter, the fighters still to come in their order.
+                std::vector<uint8_t> upcoming(g_ours.end() - g_reserve, g_ours.end());
+                if (WriteStocks(adv, upcoming)) {
+                    Log("vies : " + std::to_string(g_reserve + 1) + " (le jeu en mettait " +
+                        std::to_string(team.stockCount + 1) + " : " + Describe(stocks) + ")");
+                    ReadTeam(adv, team);
+                }
+            } else {
+                Log("changement d'equipe non interprete, laisse tel quel : " + Describe(sel) +
+                    " (reserve : " + Describe(stocks) + ")");
+            }
         }
         g_haveLast = true;
         g_last = team;
