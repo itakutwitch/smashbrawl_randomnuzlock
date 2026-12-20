@@ -9,6 +9,8 @@
 //   * A character that loses its life is dead for the rest of the run.
 //   * A dead or missed character's place stays empty: one life less for that level.
 //   * No living character for a level: the run is lost (the mod stops changing the game).
+//   * Every new Subspace Emissary game is a new run with a new draw (a team written while the
+//     save has no level cleared, after the current run has begun).
 //   * The opening: the run's first recruit is Kirby's stand-in. Until then Mario's stand-in only
 //     plays as a guest (the story's first fights); once Kirby is met, Mario is missed.
 //
@@ -22,12 +24,15 @@
 //   +0x2E0         99 stock entries of 8 bytes: s32 state (0 used, -1 free), u8 kind
 //   +0x5FA s8      number of stock entries in use (the lives left)
 //   +0x5FB s8      same count, kept by setSelChar
+//   +0x004         34 level records of 0x14 bytes, u32 state first (0: never cleared)
 //   +0x620 u32     current level id (its top byte is the level on the map: the "zone")
 // A level's team is a fresh write of these lists (from the selection screen or the story).
 // The game clears the whole list of selected fighters when it writes one, so this mod leaves a
 // mark in the list's last slot (never used: no team has 39 fighters) to recognise its own team.
-// While a level plays, the game drops the first stock entry when a life is lost: that is how
-// a death is seen.
+// The fighter in play is not in the stock entries: they hold the ones still to come, so a team
+// of n fighters is written with n-1 entries (one life per fighter). When a life is lost the game
+// drops the first entry and that fighter comes in: the one that was in play is dead. A game over
+// (no entry left, then the same level's team written again) is the last fighter's death.
 //
 // State: UserData\Nuzlocke\state.txt (delete it to start a new run). Log: UserData\Nuzlocke\log.txt.
 
@@ -116,6 +121,7 @@ struct Team {
     std::array<uint8_t, kMaxSel> sel{};
     int8_t stockCount = 0;
     std::array<uint8_t, kMaxStocks> stock{};
+    uint32_t level = 0;  // not compared: the level id alone moving is no change of team
     bool operator==(const Team& o) const {
         if (marked != o.marked || selCount != o.selCount || stockCount != o.stockCount) return false;
         for (int i = 0; i < selCount && i < kMaxSel; ++i) if (sel[i] != o.sel[i]) return false;
@@ -127,6 +133,7 @@ struct Team {
 Run g_run;
 bool g_haveLast = false;
 Team g_last;          // the team as it was after this mod last looked at (or wrote) it
+uint8_t g_active = 0xFF;  // the fighter of ours in play (0xFF: none known)
 uint32_t g_frame = 0;
 bool g_enabled = false;
 bool g_inAdventure = false;
@@ -253,6 +260,19 @@ bool InAdventure() {
     return std::string(name).rfind("sqAdventure", 0) == 0;
 }
 
+// A save with no level cleared: a new game (or its first level played again).
+bool NoLevelCleared(uint32_t adv) {
+    for (int i = 0; i < 34; ++i) {
+        uint32_t state = 0;
+        if (!Memory::TryRead32(adv + 0x04 + 0x14 * i, state) || state != 0) return false;
+    }
+    return true;
+}
+
+bool RunStarted() {
+    return std::any_of(kPool.begin(), kPool.end(), [](uint8_t k) { return g_run.status[k] != Unknown; });
+}
+
 bool AdvData(uint32_t& adv) {
     uint32_t global = 0;
     if (!Memory::TryRead32(kGameGlobal, global) || !PlausiblePointer(global)) return false;
@@ -269,19 +289,21 @@ bool ReadTeam(uint32_t adv, Team& team) {
     if (team.stockCount < 0 || team.stockCount > kMaxStocks) return false;
     for (int i = 0; i < team.selCount; ++i) if (!Read8(adv + kSelIds + i, team.sel[i])) return false;
     for (int i = 0; i < team.stockCount; ++i) if (!Read8(adv + kStocks + 8 * i + 4, team.stock[i])) return false;
-    return true;
+    return Memory::TryRead32(adv + kLevelId, team.level);
 }
 
+// Every fighter in the list of selected fighters (the order they come in), the ones after the
+// first in the stock entries: one life each.
 bool WriteTeam(uint32_t adv, const std::vector<uint8_t>& kinds) {
-    const int n = int(kinds.size());
+    const int n = int(kinds.size()), reserve = n - 1;
     bool ok = Write8(adv + kSelCount, uint8_t(n)) && Write8(adv + kSelIndex, 0);
     for (int i = 0; i < kMaxSel; ++i) ok = ok && Write8(adv + kSelIds + i, i < n ? kinds[i] : 0xFF);
     ok = ok && Write8(adv + kSelIds + kMaxSel - 1, kMark);
     for (int i = 0; i < kMaxStocks; ++i) {
-        ok = ok && Memory::TryWrite32(adv + kStocks + 8 * i, i < n ? 0u : 0xFFFFFFFFu);
-        ok = ok && Write8(adv + kStocks + 8 * i + 4, i < n ? kinds[i] : 0xFF);
+        ok = ok && Memory::TryWrite32(adv + kStocks + 8 * i, i < reserve ? 0u : 0xFFFFFFFFu);
+        ok = ok && Write8(adv + kStocks + 8 * i + 4, i < reserve ? kinds[i + 1] : 0xFF);
     }
-    return ok && Write8(adv + kStockCount, uint8_t(n)) && Write8(adv + kStockCount2, uint8_t(n));
+    return ok && Write8(adv + kStockCount, uint8_t(reserve)) && Write8(adv + kStockCount2, uint8_t(reserve));
 }
 
 // The story fighter a fighter of ours stands for (the permutation's inverse).
@@ -292,19 +314,23 @@ uint8_t StoryFighterOf(uint8_t ours) {
 }
 
 // While a level plays: lives lost show up as stock entries dropped from the front.
+void MarkDead(uint8_t ours, const char* how) {
+    const uint8_t story = StoryFighterOf(ours);
+    if (story == 0xFF || g_run.status[story] != Recruited) return;  // only recruits can die (not the opening's guest)
+    g_run.status[story] = Dead;
+    Log(std::string("MORT : ") + Name(g_run.map[story]) + " (a la place de " + Name(story) + ", " + how + ")");
+    Save();
+}
+
+// While a level plays: a life lost shows up as the first stock entry dropped; that fighter comes
+// in and the one that was in play is dead.
 bool HandleLostLives(const Team& before, const Team& now) {
-    // One life at a time: several entries gone in one frame is the game resetting the list.
-    const int dropped = before.stockCount - now.stockCount;
+    const int dropped = before.stockCount - now.stockCount;  // one life at a time: more is a reset
     if (dropped != 1 || now.selCount != before.selCount) return false;
     for (int i = 0; i < now.stockCount; ++i)
-        if (now.stock[i] != before.stock[i + dropped]) return false;
-    for (int i = 0; i < dropped; ++i) {
-        const uint8_t story = StoryFighterOf(before.stock[i]);
-        if (story == 0xFF || g_run.status[story] != Recruited) continue;  // only recruits can die (not the opening's guest)
-        g_run.status[story] = Dead;
-        Log(std::string("MORT : ") + Name(g_run.map[story]) + " (a la place de " + Name(story) + ")");
-    }
-    Save();
+        if (now.stock[i] != before.stock[i + 1]) return false;
+    if (g_active != 0xFF) MarkDead(g_active, "vie perdue");
+    g_active = before.stock[0];
     return true;
 }
 
@@ -379,6 +405,7 @@ void HandleNewTeam(uint32_t adv, const Team& team) {
         return;
     }
     if (!WriteTeam(adv, ours)) { Log("erreur : impossible d'ecrire l'equipe"); return; }
+    g_active = ours.front();
 
     // The first fighter may already sit in the match setup (gmGlobalModeMelee player 1).
     uint32_t global = 0, melee = 0;
@@ -406,15 +433,25 @@ void OnFrame() noexcept {
         g_inAdventure = InAdventure();
         if (!g_inAdventure) { g_haveLast = false; return; }
         if (!g_run.loaded) Load();
-        if (g_run.lost) return;
 
         uint32_t adv = 0;
         Team team;
         if (!AdvData(adv) || !ReadTeam(adv, team)) return;
         if (g_haveLast && team == g_last) return;
 
+        if (!team.marked && team.selCount > 0 && NoLevelCleared(adv) && RunStarted()) {
+            Log("nouvelle partie de l'Univers subspatial : nouveau tirage");
+            NewRun();
+        }
+        if (g_run.lost) { g_last = team; g_haveLast = true; return; }
+
         if (!team.marked) {
             // The game wrote a team (or this is a team it wrote before this mod was running).
+            // The same level again after the last life was gone: a game over, the last fighter died.
+            if (g_haveLast && g_last.marked && g_last.stockCount == 0 && g_active != 0xFF &&
+                team.level == g_last.level && !g_run.lost)
+                MarkDead(g_active, "game over");
+            g_active = 0xFF;
             if (team.selCount > 0) {
                 HandleNewTeam(adv, team);
                 ReadTeam(adv, team);
