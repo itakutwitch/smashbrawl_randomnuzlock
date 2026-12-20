@@ -591,19 +591,20 @@ std::string StandInText(uint8_t storyKind) {
 }
 
 // The Subspace Emissary's own character choice (Kirby or Mario at the start...) is drawn by
-// sora_adv_menu_visual, during scAdvVisual. Its task keeps, from what fn_29_21F0 writes back:
-//   +0x164 s32  the choice of player 1 (an index in the list below)
-//   +0x18C s32  the number of players
+// sora_adv_menu_visual, during scAdvVisual. Its task keeps (fn_29_1120 moves the cursor,
+// fn_29_21F0 writes the result back):
+//   +0x190 s32  player 1's cursor (an index in the list below; player 2's area is 0xD8 further)
 //   +0x26C      the choices, 0x14 bytes each, the fighter (gmCharacterKind, s8) first
+//   +0x334 s32  the number of choices
 //   +0x348      the adventure's selection data (sqAdventure + 0x24), where the result goes
 // The task is found from that last pointer, near the selection data in memory.
-constexpr uint32_t kVisChoice = 0x164, kVisPlayers = 0x18C, kVisList = 0x26C, kVisParam = 0x348;
+constexpr uint32_t kVisCursor = 0x190, kVisList = 0x26C, kVisCount = 0x334, kVisParam = 0x348;
 
 bool PlausibleVisualTask(uint32_t task) {
-    uint32_t idx = 0, players = 0;
+    uint32_t idx = 0, count = 0;
     uint8_t kind = 0xFF;
-    if (!Memory::TryRead32(task + kVisChoice, idx) || !Memory::TryRead32(task + kVisPlayers, players)) return false;
-    if (players < 1 || players > 4 || idx > 16) return false;
+    if (!Memory::TryRead32(task + kVisCursor, idx) || !Memory::TryRead32(task + kVisCount, count)) return false;
+    if (count < 1 || count > 16 || idx >= count) return false;
     return Read8(task + kVisList + idx * 0x14, kind) && kind < 0x40;
 }
 
@@ -635,7 +636,7 @@ uint8_t VisualHover() {
     if (!task || !PlausibleVisualTask(task)) return 0xFF;
     uint32_t idx = 0;
     uint8_t kind = 0xFF;
-    Memory::TryRead32(task + kVisChoice, idx);
+    Memory::TryRead32(task + kVisCursor, idx);
     Read8(task + kVisList + idx * 0x14, kind);
     if (int(idx) != lastIdx) {
         lastIdx = int(idx);
