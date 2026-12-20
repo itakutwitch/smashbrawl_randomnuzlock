@@ -26,7 +26,9 @@
 //   +0x2DE/+0x2DF  the form players 1 and 2 last chose (Sheik, Zero Suit Samus...): left alone
 //   +0x2E0         99 stock entries of 8 bytes: s32 state (0 used, -1 free), u8 kind
 //   +0x5FA s8      number of stock entries in use (the lives left)
-//   +0x5FB s8      same count, kept by setSelChar
+//   +0x5FB s8      the number of fighters in the team (setSelChar counts every one): when the
+//                  level starts, sora_adv_stage (fn_40_1048C) rebuilds the stock entries from it,
+//                  0x5FB - 1 fighters after the one in play, plus one generic life per entry of state 1
 //   +0x620 u32     current level id: 0xLLAA0100, LL the step of the story, AA the area; LLAA is a
 //                  level of the map (0300 then 0301 for the next one): the "zone"
 // A level's team is a fresh write of these lists (from the selection screen or the story).
@@ -354,14 +356,14 @@ bool ReadTeam(uint32_t adv, Team& team) {
 // Every fighter in the list of selected fighters (the order they come in), the ones after the
 // first in the stock entries: one life each.
 // The stock entries alone: the fighters still to come.
-bool WriteStocks(uint32_t adv, const std::vector<uint8_t>& upcoming) {
+bool WriteStocks(uint32_t adv, const std::vector<uint8_t>& upcoming, int fighters) {
     const int n = int(upcoming.size());
     bool ok = true;
     for (int i = 0; i < kMaxStocks; ++i) {
         ok = ok && Memory::TryWrite32(adv + kStocks + 8 * i, i < n ? 0u : 0xFFFFFFFFu);
         ok = ok && Write8(adv + kStocks + 8 * i + 4, i < n ? upcoming[i] : 0xFF);
     }
-    return ok && Write8(adv + kStockCount, uint8_t(n)) && Write8(adv + kStockCount2, uint8_t(n));
+    return ok && Write8(adv + kStockCount, uint8_t(n)) && Write8(adv + kStockCount2, uint8_t(fighters));
 }
 
 bool WriteTeam(uint32_t adv, const std::vector<uint8_t>& kinds) {
@@ -373,7 +375,7 @@ bool WriteTeam(uint32_t adv, const std::vector<uint8_t>& kinds) {
         ok = ok && Memory::TryWrite32(adv + kStocks + 8 * i, i < reserve ? 0u : 0xFFFFFFFFu);
         ok = ok && Write8(adv + kStocks + 8 * i + 4, i < reserve ? kinds[i + 1] : 0xFF);
     }
-    return ok && Write8(adv + kStockCount, uint8_t(reserve)) && Write8(adv + kStockCount2, uint8_t(reserve));
+    return ok && Write8(adv + kStockCount, uint8_t(reserve)) && Write8(adv + kStockCount2, uint8_t(n));
 }
 
 // The story fighter a fighter of ours stands for (the permutation's inverse).
@@ -627,7 +629,7 @@ void OnFrame() noexcept {
                 // The game sets the level's number of lives itself when the level starts: back to one
                 // life per fighter, the fighters still to come in their order.
                 std::vector<uint8_t> upcoming(g_ours.end() - g_reserve, g_ours.end());
-                if (WriteStocks(adv, upcoming)) {
+                if (WriteStocks(adv, upcoming, int(g_ours.size()))) {
                     Log("vies : " + std::to_string(g_reserve + 1) + " (le jeu en mettait " +
                         std::to_string(team.stockCount + 1) + " : " + Describe(stocks) + ")");
                     ReadTeam(adv, team);
