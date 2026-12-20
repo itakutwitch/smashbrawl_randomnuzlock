@@ -171,10 +171,24 @@ constexpr const char* kCheat[] = {
     "896C0004 280B00FF",
     "41820008 99710000",
     "38000000 00000000",
+    // Character select (sora_menu_sel_char, setCharPic): note the fighter the cursor is on (r4, a
+    // MuSelchkind) in a mailbox after "NZSC", for the mod to show its stand-in.
+    "C269742C 00000006",
+    "7C0802A6 48000015",
+    "4E5A5343 FFFFFFFF",
+    "FFFFFFFF FFFFFFFF",
+    "7D8802A6 7C0803A6",
+    "906C0004 908C0008",
+    "9421FF80 00000000",
     nullptr};
 constexpr uint32_t kCodeListSlot = 0x80001804u;  // the code handler's code list address
 constexpr uint32_t kTableMagic = 0x4E555A4Cu;     // "NUZL", after the hook's bl
 uint32_t g_table = 0;                             // the table's guest address (0: not found)
+constexpr uint32_t kHoverMagic = 0x4E5A5343u;     // "NZSC", the character select mailbox
+constexpr uint32_t kSelchkindTable = 0x80455458u; // muMenu's MuSelchkind table: 16 bytes each, byte 0 the fighter
+uint32_t g_hover = 0;                             // the mailbox's guest address (0: not found)
+uint32_t g_hoverLast = 0xFFFFFFFFu;
+std::string g_hoverText;                          // shown on the character select (g_screenMutex)
 std::array<uint8_t, 0x40> g_tableShadow{};
 bool g_tableWritten = false;
 
@@ -539,6 +553,54 @@ void HandleNewTeam(uint32_t adv, const Team& team) {
     Log("equipe : " + Describe(ours));
 }
 
+// What a story fighter is in this run, for the character select.
+std::string StandInText(uint8_t storyKind) {
+    const uint8_t c = PrincessOf(Canonical(storyKind));
+    if (c == 0xFF) return "";
+    uint32_t adv = 0, level = 0;
+    const bool recruitTaken = AdvData(adv) && Memory::TryRead32(adv + kLevelId, level) && g_run.zones.count(level >> 16) != 0;
+    const char* state = "";
+    switch (g_run.status[c]) {
+        case Recruited: state = "recrue"; break;
+        case Dead: state = "mort"; break;
+        default: state = recruitTaken ? "rate" : "peut etre recrute"; break;
+    }
+    return std::string(Name(storyKind)) + " = " + Name(g_run.map[c]) + " (" + state + ")";
+}
+
+// The fighter under the cursor on the character select, from the hook's mailbox.
+void UpdateHover(bool sceneChanged) {
+    uint32_t w = 0, list = 0;
+    if (g_hover && !(Memory::TryRead32(g_hover, w) && w == kHoverMagic)) g_hover = 0;
+    if (!g_hover) {
+        if (!Memory::TryRead32(kCodeListSlot, list) || !PlausiblePointer(list)) return;
+        for (uint32_t a = list; a < list + 0x40000u; a += 4) {
+            uint32_t before = 0;
+            if (!Memory::TryRead32(a, w)) break;
+            if (w == kHoverMagic && Memory::TryRead32(a - 4, before) && before == 0x48000015u) { g_hover = a; break; }
+        }
+        if (!g_hover) return;
+    }
+    if (sceneChanged || g_scene == "scMelee") {  // a new screen, or a fight: nothing hovered
+        Memory::TryWrite32(g_hover + 8, 0xFFFFFFFFu);
+        g_hoverLast = 0xFFFFFFFFu;
+        std::lock_guard<std::mutex> lock(g_screenMutex);
+        g_hoverText.clear();
+        return;
+    }
+    uint32_t sel = 0;
+    if (!Memory::TryRead32(g_hover + 8, sel) || sel == g_hoverLast) return;
+    g_hoverLast = sel;
+    std::string text;
+    if (sel < 0x40 && g_run.loaded && !g_run.lost && g_choice == Nuzlocke) {
+        uint8_t kind = 0xFF;
+        if (Read8(kSelchkindTable + sel * 16, kind) && kind != 0xFF) text = StandInText(kind);
+        Log("survol : selection " + Hex(sel, 2) + " -> " + (kind < 0x2C ? Name(kind) : "?") + " (scene " + g_scene + ")");
+    }
+    std::lock_guard<std::mutex> lock(g_screenMutex);
+    g_hoverText = text;
+}
+
 // Finds the hook's table in the code list and fills it: the stand-in of every story fighter while
 // the run goes on, 0xFF (no change) otherwise.
 void UpdateTable() {
@@ -660,6 +722,7 @@ void OnFrame() noexcept {
         if (now != scene) {
             scene = now;
             g_scene = now;
+            UpdateHover(true);
             uint32_t site = 0;
             Memory::TryRead32(kLivesSite, site);
             Log("scene : " + scene + " (vies generiques : " +
@@ -673,6 +736,7 @@ void OnFrame() noexcept {
 
         uint32_t adv = 0;
         Team team;
+        UpdateHover(false);
         if (!AdvData(adv) || !ReadTeam(adv, team)) { UpdateTable(); return; }
         // A new game shows in the level id before the team is written: draw now, so the hook
         // already gives the new stand-ins.
@@ -779,11 +843,30 @@ void DrawPrompt() {
 }
 } // namespace
 
+// The hovered fighter's stand-in, in a band at the top of the character select.
+void DrawHover(const std::string& text) {
+    const ImGuiViewport* viewport = ImGui::GetMainViewport();
+    const float scale = std::max(1.0f, viewport->Size.y / 720.0f);
+    ImGui::SetNextWindowPos(ImVec2(viewport->Pos.x + viewport->Size.x * 0.5f, viewport->Pos.y + 24.0f * scale), ImGuiCond_Always, ImVec2(0.5f, 0.0f));
+    ImGui::SetNextWindowBgAlpha(0.8f);
+    constexpr ImGuiWindowFlags kFlags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_AlwaysAutoResize |
+        ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav;
+    if (ImGui::Begin("NuzlockeSurvol", nullptr, kFlags)) {
+        ImGui::SetWindowFontScale(scale * 1.6f);
+        ImGui::TextColored(ImVec4(1.0f, 0.82f, 0.35f, 1.0f), "%s", text.c_str());
+    }
+    ImGui::End();
+}
+
 void DrawOverlay() noexcept {
     try {
         if (PromptOpen()) { DrawPrompt(); return; }
-        if (!g_enabled || !g_run.lost || g_choice != Nuzlocke) return;
+        if (!g_enabled || g_choice != Nuzlocke) return;
         std::lock_guard<std::mutex> lock(g_screenMutex);
+        if (!g_run.lost) {
+            if (!g_hoverText.empty()) DrawHover(g_hoverText);
+            return;
+        }
         const ImGuiViewport* viewport = ImGui::GetMainViewport();
         const float scale = std::max(1.0f, viewport->Size.y / 720.0f);
         constexpr ImGuiWindowFlags kFlags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs |
