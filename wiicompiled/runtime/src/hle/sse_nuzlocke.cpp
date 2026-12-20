@@ -171,6 +171,27 @@ constexpr const char* kCheat[] = {
     "896C0004 280B00FF",
     "41820008 99710000",
     "38000000 00000000",
+    // Level start (sora_scene fn_1_3113C): the game adds the level's generic lives (two loops on
+    // counts from the level table, one by difficulty). Not to a team of this mod (marked): the
+    // counts read as 0.
+    "C26ECC74 00000005",
+    "3D80805A 818C00E0",
+    "818C0030 898C02DD",
+    "280C00FE 40820008",
+    "38000000 7C0903A6",
+    "60000000 00000000",
+    "C26ECD3C 00000005",
+    "3D80805A 818C00E0",
+    "818C0030 898C02DD",
+    "280C00FE 40820008",
+    "38000000 7C0903A6",
+    "60000000 00000000",
+    "C26ECDE8 00000005",
+    "3D80805A 818C00E0",
+    "818C0030 898C02DD",
+    "280C00FE 40820008",
+    "39000000 7D0903A6",
+    "2C080000 00000000",
     // Character select (sora_menu_sel_char, setCharPic): note the fighter the cursor is on (r4, a
     // MuSelchkind) in a mailbox after "NZSC", for the mod to show its stand-in.
     "C269742C 00000006",
@@ -568,11 +589,34 @@ std::string StandInText(uint8_t storyKind) {
     return std::string(Name(storyKind)) + " = " + Name(g_run.map[c]) + " (" + state + ")";
 }
 
+// Diagnostic: the selection's data (sqAdventure + 0x24, 0x68 bytes, where the select screen leaves
+// the fighter picked), logged when it changes, to find the fighter under the cursor.
+void DumpSelection() {
+    static std::vector<uint8_t> last;
+    static int lines = 0;
+    uint32_t mgr = 0, seq = 0, obj = 0;
+    if (lines >= 300) return;
+    if (!Memory::TryRead32(kSequenceRoot, mgr) || !PlausiblePointer(mgr)) return;
+    if (!Memory::TryRead32(mgr + 0x10, seq) || !PlausiblePointer(seq)) return;
+    if (!Memory::TryRead32(seq + 0x24, obj) || !PlausiblePointer(obj)) { last.clear(); return; }
+    std::vector<uint8_t> now(0x68);
+    for (uint32_t i = 0; i < 0x68; ++i) if (!Read8(obj + i, now[i])) return;
+    if (now == last) return;
+    last = now;
+    std::string hex;
+    for (uint32_t i = 0; i < 0x68; ++i) { hex += Hex(now[i], 2); if (i % 4 == 3) hex += ' '; }
+    Log("selection (" + Hex(obj, 8) + ", scene " + g_scene + ") : " + hex);
+    ++lines;
+}
+
 // The fighter under the cursor on the character select, from the hook's mailbox.
 void UpdateHover(bool sceneChanged) {
     uint32_t w = 0, list = 0;
     if (g_hover && !(Memory::TryRead32(g_hover, w) && w == kHoverMagic)) g_hover = 0;
     if (!g_hover) {
+        static int wait = 0;
+        if (wait > 0) { --wait; return; }
+        wait = 300;  // look again in five seconds: the scan is long
         if (!Memory::TryRead32(kCodeListSlot, list) || !PlausiblePointer(list)) return;
         for (uint32_t a = list; a < list + 0x40000u; a += 4) {
             uint32_t before = 0;
@@ -580,6 +624,7 @@ void UpdateHover(bool sceneChanged) {
             if (w == kHoverMagic && Memory::TryRead32(a - 4, before) && before == 0x48000015u) { g_hover = a; break; }
         }
         if (!g_hover) return;
+        Log("bandeau de selection : crochet trouve");
     }
     if (sceneChanged || g_scene == "scMelee") {  // a new screen, or a fight: nothing hovered
         Memory::TryWrite32(g_hover + 8, 0xFFFFFFFFu);
@@ -737,6 +782,7 @@ void OnFrame() noexcept {
         uint32_t adv = 0;
         Team team;
         UpdateHover(false);
+        DumpSelection();
         if (!AdvData(adv) || !ReadTeam(adv, team)) { UpdateTable(); return; }
         // A new game shows in the level id before the team is written: draw now, so the hook
         // already gives the new stand-ins.
