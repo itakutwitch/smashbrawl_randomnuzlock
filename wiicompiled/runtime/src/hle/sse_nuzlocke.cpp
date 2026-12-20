@@ -210,6 +210,7 @@ constexpr uint32_t kSelchkindTable = 0x80455458u; // muMenu's MuSelchkind table:
 uint32_t g_hover = 0;                             // the mailbox's guest address (0: not found)
 uint32_t g_hoverLast = 0xFFFFFFFFu;
 std::string g_hoverText;                          // shown on the character select (g_screenMutex)
+uint8_t g_visualShown = 0xFF;                     // the fighter g_hoverText is about (adventure choice)
 std::array<uint8_t, 0x40> g_tableShadow{};
 bool g_tableWritten = false;
 
@@ -589,24 +590,58 @@ std::string StandInText(uint8_t storyKind) {
     return std::string(Name(storyKind)) + " = " + Name(g_run.map[c]) + " (" + state + ")";
 }
 
-// Diagnostic: the selection's data (sqAdventure + 0x24, 0x68 bytes, where the select screen leaves
-// the fighter picked), logged when it changes, to find the fighter under the cursor.
-void DumpSelection() {
-    static std::vector<uint8_t> last;
-    static int lines = 0;
+// The Subspace Emissary's own character choice (Kirby or Mario at the start...) is drawn by
+// sora_adv_menu_visual, during scAdvVisual. Its task keeps, from what fn_29_21F0 writes back:
+//   +0x164 s32  the choice of player 1 (an index in the list below)
+//   +0x18C s32  the number of players
+//   +0x26C      the choices, 0x14 bytes each, the fighter (gmCharacterKind, s8) first
+//   +0x348      the adventure's selection data (sqAdventure + 0x24), where the result goes
+// The task is found from that last pointer, near the selection data in memory.
+constexpr uint32_t kVisChoice = 0x164, kVisPlayers = 0x18C, kVisList = 0x26C, kVisParam = 0x348;
+
+bool PlausibleVisualTask(uint32_t task) {
+    uint32_t idx = 0, players = 0;
+    uint8_t kind = 0xFF;
+    if (!Memory::TryRead32(task + kVisChoice, idx) || !Memory::TryRead32(task + kVisPlayers, players)) return false;
+    if (players < 1 || players > 4 || idx > 16) return false;
+    return Read8(task + kVisList + idx * 0x14, kind) && kind < 0x40;
+}
+
+// The fighter under player 1's cursor on that screen, or 0xFF.
+uint8_t VisualHover() {
+    static uint32_t param = 0, task = 0;
+    static int lastIdx = -1;
     uint32_t mgr = 0, seq = 0, obj = 0;
-    if (lines >= 300) return;
-    if (!Memory::TryRead32(kSequenceRoot, mgr) || !PlausiblePointer(mgr)) return;
-    if (!Memory::TryRead32(mgr + 0x10, seq) || !PlausiblePointer(seq)) return;
-    if (!Memory::TryRead32(seq + 0x24, obj) || !PlausiblePointer(obj)) { last.clear(); return; }
-    std::vector<uint8_t> now(0x68);
-    for (uint32_t i = 0; i < 0x68; ++i) if (!Read8(obj + i, now[i])) return;
-    if (now == last) return;
-    last = now;
-    std::string hex;
-    for (uint32_t i = 0; i < 0x68; ++i) { hex += Hex(now[i], 2); if (i % 4 == 3) hex += ' '; }
-    Log("selection (" + Hex(obj, 8) + ", scene " + g_scene + ") : " + hex);
-    ++lines;
+    if (g_scene != "scAdvVisual") { param = task = 0; return 0xFF; }
+    if (!Memory::TryRead32(kSequenceRoot, mgr) || !PlausiblePointer(mgr)) return 0xFF;
+    if (!Memory::TryRead32(mgr + 0x10, seq) || !PlausiblePointer(seq)) return 0xFF;
+    if (!Memory::TryRead32(seq + 0x24, obj) || !PlausiblePointer(obj)) { param = task = 0; return 0xFF; }
+    static int retry = 0;
+    static bool reported = false;
+    if (obj != param) { param = obj; task = 0; retry = 0; lastIdx = -1; reported = false; }
+    if (!task && --retry <= 0) {
+        // Look for the task (its +0x348 points to the selection data) around the data, once a
+        // second until the screen has made it.
+        retry = 60;
+        const uint32_t from = obj > 0x00400000u ? obj - 0x00400000u : 0, to = obj + 0x00400000u;
+        for (uint32_t a = (from & ~3u) + kVisParam; a < to; a += 4) {
+            uint32_t w = 0;
+            if (!Memory::TryRead32(a, w)) continue;
+            if (w == obj && PlausibleVisualTask(a - kVisParam)) { task = a - kVisParam; break; }
+        }
+        if (task) Log("choix de l'aventure : ecran trouve (" + Hex(task, 8) + ")");
+        else if (!reported) { reported = true; Log("choix de l'aventure : ecran pas encore trouve"); }
+    }
+    if (!task || !PlausibleVisualTask(task)) return 0xFF;
+    uint32_t idx = 0;
+    uint8_t kind = 0xFF;
+    Memory::TryRead32(task + kVisChoice, idx);
+    Read8(task + kVisList + idx * 0x14, kind);
+    if (int(idx) != lastIdx) {
+        lastIdx = int(idx);
+        Log("choix de l'aventure : curseur sur " + std::to_string(idx) + " (" + (kind < 0x2C ? Name(kind) : "?") + ")");
+    }
+    return kind;
 }
 
 // The fighter under the cursor on the character select, from the hook's mailbox.
@@ -629,6 +664,7 @@ void UpdateHover(bool sceneChanged) {
     if (sceneChanged || g_scene == "scMelee") {  // a new screen, or a fight: nothing hovered
         Memory::TryWrite32(g_hover + 8, 0xFFFFFFFFu);
         g_hoverLast = 0xFFFFFFFFu;
+        g_visualShown = 0xFF;
         std::lock_guard<std::mutex> lock(g_screenMutex);
         g_hoverText.clear();
         return;
@@ -782,7 +818,15 @@ void OnFrame() noexcept {
         uint32_t adv = 0;
         Team team;
         UpdateHover(false);
-        DumpSelection();
+        {
+            const uint8_t kind = (g_run.loaded && !g_run.lost && g_choice == Nuzlocke) ? VisualHover() : 0xFF;
+            if (kind != g_visualShown) {
+                g_visualShown = kind;
+                const std::string text = kind == 0xFF ? std::string() : StandInText(kind);
+                std::lock_guard<std::mutex> lock(g_screenMutex);
+                g_hoverText = text;
+            }
+        }
         if (!AdvData(adv) || !ReadTeam(adv, team)) { UpdateTable(); return; }
         // A new game shows in the level id before the team is written: draw now, so the hook
         // already gives the new stand-ins.
